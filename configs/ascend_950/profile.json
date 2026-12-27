@@ -1,0 +1,9 @@
+{
+  "tp": 8,
+  "chips_per_card": 1,
+  "kv": "fp8_e4m3",
+  "main_dtype": "torch.float8_e4m3fn",
+  "index_dtype": "torch.float8_e4m3fn",
+  "mem_fraction": {"glm53": 0.95, "hy4": 0.90},
+  "extra_args": []
+}

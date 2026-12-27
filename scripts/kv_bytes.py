@@ -1,0 +1,31 @@
+"""Execute the two NPU tests in the pinned dev export on one assigned chip."""
+
+import os
+import runpy
+import sys
+import unittest
+from pathlib import Path
+
+import torch
+import torch_npu  # noqa: F401
+
+if __name__ == "__main__":
+    if torch.npu.device_count() != 1:
+        raise SystemExit("Exactly one assigned NPU must be visible")
+    torch.npu.set_device(0)
+    import sglang
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
+
+    src = Path(os.environ["AB_SOURCE"])
+    if Path(sglang.__file__).resolve() != src / "python/sglang/__init__.py":
+        raise SystemExit("Incorrect SGLang import path")
+    target = sys.argv[1]
+    if not {"910": is_npu_arch22, "950": is_npu_arch35}[target]():
+        raise SystemExit(f"Device architecture does not match {target}")
+    print(torch.npu.get_device_name(), flush=True)
+    path = src / "test/registered/npu/basic_function/HiCache/test_npu_selective_kv_restore_data.py"
+    case = runpy.run_path(str(path))["TestSelectiveKVDataNPU"]
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(case)
+    results = unittest.TextTestRunner(verbosity=2).run(suite)
+    if results.testsRun != 2 or results.skipped or not results.wasSuccessful():
+        raise SystemExit("Both KV tests must run and pass")

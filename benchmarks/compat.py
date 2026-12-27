@@ -1,0 +1,158 @@
+"""Optional, symmetric model adaptations. Apply to an ephemeral export only."""
+
+import difflib
+
+
+def adapt(source, model, indexer):
+    root = source / "python/sglang/srt"
+    changes = []
+
+    def edit(path, *pairs):
+        f = root / path
+        old = new = f.read_text()
+        for before, after in pairs:
+            if new.count(before) != 1:
+                raise RuntimeError(f"Unexpected source revision at {path}: {before[:70]}")
+            new = new.replace(before, after)
+        compile(new, str(f), "exec")
+        changes.extend(
+            difflib.unified_diff(
+                old.splitlines(True), new.splitlines(True), "a/" + path, "b/" + path
+            )
+        )
+        f.write_text(new)
+
+    if indexer == "bf16":
+        # Archived 32-head software stack. Preserve the packed FP8 main.
+        edit(
+            "hardware_backend/npu/kv_capability.py",
+            (
+                """                indexer_quant=True,
+                indexer_kv_dtype=kv_cache_dtype,
+                indexer_scale_dtype=torch.float32,""",
+                """                indexer_quant=False,
+                indexer_kv_dtype=torch.bfloat16,
+                indexer_scale_dtype=None,""",
+            ),
+        )
+        edit(
+            "mem_cache/kv_cache_dtype.py",
+            (
+                """    if indexer_kv_cache_dtype is None:
+        if main_kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+            return QUANT_MODE_TOKEN_FP8 if kpool_compressed else QUANT_MODE_MXFP8
+        return None""",
+                """    if indexer_kv_cache_dtype is None:
+        return None""",
+            ),
+        )
+        edit(
+            "hardware_backend/npu/memory_pool_npu.py",
+            (
+                """                    self.dsa_kv_cache_store_fp8
+                    or self._requested_indexer_quant_mode""",
+                """                    (self.dsa_kv_cache_store_fp8 and self.indexer_quant)
+                    or self._requested_indexer_quant_mode""",
+            ),
+        )
+        edit(
+            "model_executor/pool_configurator.py",
+            (
+                """            if dtype != torch.float8_e4m3fn:
+                indexer_quant_mode = resolve_indexer_quant_mode(""",
+                """            if dtype == torch.float8_e4m3fn:
+                indexer_size_per_token = index_head_dim
+                element_size = 2
+            else:
+                indexer_quant_mode = resolve_indexer_quant_mode(""",
+            ),
+        )
+
+    if model == "hy4":
+        # The generic HY4 forward demands MLA. Ascend dispatches DSA_NPU.
+        # Route the same sigmoid gate and per-head attention sink through that path.
+        edit(
+            "models/hunyuan_v4.py",
+            (
+                """        if method != AttnForwardMethod.MLA:
+            raise RuntimeError("HYV4 requires the sparse MLA attention path")""",
+                """        if method != AttnForwardMethod.DSA_NPU:
+            raise RuntimeError("HY4 replay requires Ascend DSA_NPU")""",
+            ),
+            (
+                """        self.learnable_sink_param.weight_loader = self._sink_weight_loader""",
+                """        self.register_buffer("_ab_full_sink", torch.empty(
+            config.num_attention_heads, dtype=torch.float32), persistent=False)
+        def load_sinks(param, loaded_weight):
+            self._sink_weight_loader(param, loaded_weight)
+            self._ab_full_sink.copy_(loaded_weight.float().reshape(-1))
+        self.learnable_sink_param.weight_loader = load_sinks""",
+            ),
+            (
+                """    def prepare_attention_output_gate(self, hidden_states):""",
+                """    def _apply_gated(self, attn_out, gate):
+        return self.apply_attention_output_gate(attn_out, gate)
+
+    def prepare_attention_output_gate(self, hidden_states):""",
+            ),
+        )
+        edit(
+            "hardware_backend/npu/modules/deepseek_v2_attention_mla_npu.py",
+            (
+                """    # Resolved here so the core can read the cached plan back.""",
+                """    if input_on_attn_tp_slices:
+        raise RuntimeError("HY4 output gate requires TP-gathered inputs")
+    hy_gate = m.prepare_attention_output_gate(hidden_states)
+    # Use a TP-local sink with sharded heads, all sinks with token sharding.
+    m.attn_mqa._ab_sink = m.learnable_sink_param.detach()
+    if m.attn_mqa_for_dsa_token_shard is not None:
+        m.attn_mqa_for_dsa_token_shard._ab_sink = m._ab_full_sink
+    # Resolved here so the core can read the cached plan back.""",
+            ),
+            (
+                """        positions,
+        mla_preprocess_used,
+    )
+
+
+def prepare_dcp_extend_metadata_npu""",
+                """        positions,
+        mla_preprocess_used,
+        hy_gate,
+    )
+
+
+def prepare_dcp_extend_metadata_npu""",
+            ),
+        )
+        backend = "hardware_backend/npu/attention/ascend_backend.py"
+        src = (root / backend).read_text()
+        start = src.index(
+            "        if self.qk_rope_head_dim == 0 and (", src.index("    def _forward_fp8_sparse(")
+        )
+        end = src.index("    def do_cp_attn_fia(", start)
+        edit(
+            backend,
+            (
+                src[start:end],
+                """        # Same packed FP8 SFA interface and max/sum layout as dsa_dcp.py.
+        # Include the zero-value sink by multiplying the normalized result
+        # by exp(LSE) / (exp(LSE) + exp(sink)).
+        from sgl_kernel_npu.operators.attention import kv_quant_sparse_flash_attention
+        sink = layer._ab_sink
+        if sink.numel() != q_nope.shape[1]:
+            raise RuntimeError("HY4 sink head count differs from the local query")
+        out, mx, sm = kv_quant_sparse_flash_attention(
+            query=q_nope, query_rope=q_pe, packed_kv=packed_kv.view(torch.uint8),
+            sparse_indices=topk_indices, block_table=block_table,
+            actual_seq_lengths_query=actual_seq_qlen.to(q_nope.device, torch.int32),
+            actual_seq_lengths_kv=actual_seq_lengths_kv.to(q_nope.device, torch.int32),
+            scale_value=layer.scaling, return_softmax_lse=True,
+        )
+        lse = (mx.float() + sm.float().log()).permute(1, 0, 2).reshape(out.shape[:2])
+        return (out.float() * torch.sigmoid(lse - sink).unsqueeze(-1)).to(out.dtype)
+
+""",
+            ),
+        )
+    return "".join(changes)

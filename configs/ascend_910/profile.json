@@ -1,0 +1,9 @@
+{
+  "tp": 16,
+  "chips_per_card": 2,
+  "kv": "int8",
+  "main_dtype": "torch.int8",
+  "index_dtype": "torch.int8",
+  "mem_fraction": {"glm53": 0.80},
+  "extra_args": ["--dtype", "bfloat16", "--disable-shared-experts-fusion"]
+}
