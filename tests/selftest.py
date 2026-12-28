@@ -17,6 +17,7 @@ import numpy as np
 from analysis.summarize import summarize
 from benchmarks import ab, worker
 from benchmarks.compat import adapt
+from benchmarks.layer_sdma import layer_indices, transfer_layer
 
 
 def example(arm, h):
@@ -28,7 +29,8 @@ def example(arm, h):
             remaining=0,
             layers=78,
             main_shape=[1, 78, 128, 1, 656],
-            index_shape=[1, 78, 128, 1, 128],
+            index_shape=[1, 2, 128, 1, 128],
+            index_layers=[0, 4],
             index_dtype="torch.float8_e4m3fn",
             main_dtype="torch.float8_e4m3fn",
             index_scale_dtype="torch.uint8",
@@ -36,11 +38,12 @@ def example(arm, h):
             io="kernel_ascend",
             layout="page_first_kv_split",
             host_backend="none",
-            sdma=["D2H", "H2D"],
+            sdma=["D2H"] + ["H2D"] * (80 if arm == "main" else 1),
+            layer_copies=[[j, 2 if j in (0, 4) else 1] for j in range(78)] if arm == "main" else [],
             selective=arm == "dev",
             h2d=[[78, True, False]] if arm == "main" else [[1, False, False]],
             group_spans=[] if arm == "main" else [[0, 4], [4, 78]],
-            layer_waits=[] if arm == "main" else list(range(78)),
+            layer_waits=list(range(78)),
             restores=[]
             if arm == "main"
             else [dict(history=h, groups=2, selected={"0": 12, "4": 9}, full=False)],
@@ -50,6 +53,80 @@ def example(arm, h):
 
 
 class HarnessTest(unittest.TestCase):
+    def test_physical_page_mapping(self):
+        # Physical pages 2 and 0, logical layer 4 at compact index slot 1.
+        tokens = np.array([8, 9, 10, 11, 0, 1, 2, 3], dtype=np.int64)
+        np.testing.assert_array_equal(
+            layer_indices(tokens, 4, 6, 4), [64, 65, 66, 67, 16, 17, 18, 19]
+        )
+        np.testing.assert_array_equal(layer_indices(tokens, 4, 2, 1), [20, 21, 22, 23, 4, 5, 6, 7])
+
+    def test_layer_sdma_payloads(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("Optional CPU tensor test requires torch")
+
+        # Page-first source with a compact Indexer K at layers 0 and 2.
+        def pages(layers, width):
+            return torch.arange(3 * layers * 4 * width).view(3, layers, 4, 1, width)
+
+        main, index, scales = pages(3, 8), pages(2, 3), pages(2, 4)
+        dest, keys, factors = [
+            torch.full_like(x.transpose(0, 1).contiguous(), -1) for x in (main, index, scales)
+        ]
+        empty = torch.empty(0)
+        native = SimpleNamespace(v=empty, index_k=keys, index_layer_indices=(0, 2))
+        pool = SimpleNamespace(
+            _native_buffers=native,
+            layout="page_first_kv_split",
+            pin_memory=True,
+            page_size=4,
+            k_buffer=main,
+            v_buffer=empty,
+            index_k_buffer=index,
+            index_k_scale_buffer=scales,
+            _npu_layer_bindings={},
+            _host_layer_by_controller=range(3),
+        )
+        for i, slot in enumerate((0, None, 1)):
+            pool._npu_layer_bindings[i] = dict(
+                device_k=dest[i : i + 1],
+                device_index_k=None if slot is None else keys[slot : slot + 1],
+                device_index_k_scale=None if slot is None else factors[slot : slot + 1],
+            )
+
+        def exchange(**kw):
+            self.assertEqual((kw["direction"], kw["impl"]), ("H2D", "aclrt"))
+            hp = kw["host_indices"][::4] // 4
+            dp = kw["device_indices"][::4] // 4
+            for field in ("k", "index_k_scale"):
+                host, device = kw["host_" + field], kw["device_" + field]
+                if host is not None:
+                    self.assertTrue(host.is_contiguous())
+                    self.assertEqual((host.shape[1], device.shape[0]), (1, 1))
+                    device[0, dp] = host[hp, 0]
+
+        sdma = SimpleNamespace(
+            host_memory_backend=lambda: "none",
+            _scale_view=lambda x: x,
+            transfer_kv_dim_exchange=exchange,
+        )
+        for layer in range(3):
+            transfer_layer(
+                pool,
+                torch.tensor([8, 9, 10, 11, 0, 1, 2, 3]),
+                torch.arange(4, 12),
+                layer,
+                "H2D",
+                sdma,
+            )
+            self.assertTrue(torch.equal(dest[layer, 1:], main[[2, 0], layer]))
+            self.assertTrue((dest[layer + 1 :] == -1).all())
+        for src, dst in ((index, keys), (scales, factors)):
+            self.assertTrue(torch.equal(dst[:, 1:], src[[2, 0]].transpose(0, 1)))
+            self.assertTrue((dst[:, 0] == -1).all())
+
     def test_replay_pair_and_resume(self):
         for model in ab.MODELS:
             h = 2048
@@ -67,6 +144,7 @@ class HarnessTest(unittest.TestCase):
                 cases=[case],
                 repeats=2,
                 revisions=ab.REVS,
+                baseline="full-page SDMA (per layer)",
                 indexer="native",
                 order="main,dev",
             )
@@ -130,16 +208,26 @@ class HarnessTest(unittest.TestCase):
                 ("host_backend", "acl"),
                 ("sdma", []),
                 ("sdma", ["H2D", "H2D"]),
+                ("layer_waits", [3, 77]),
             ):
                 altered = copy.deepcopy(ranks)
                 altered[1][field] = wrong
                 with self.assertRaises(RuntimeError):
                     check(altered)
-            if arm == "dev":
+            if arm == "main":
+                for field, bad in (
+                    ("sdma", ["H2D"]),
+                    ("layer_copies", [[0, 80]] + [[j, 0] for j in range(1, 78)]),
+                    ("index_layers", [0, 5]),
+                ):
+                    altered = copy.deepcopy(ranks)
+                    altered[0][field] = bad
+                    with self.assertRaises(RuntimeError):
+                        check(altered)
+            else:
                 for field, bad in (
                     ("group_spans", [[0, 1], [1, 4], [4, 78]]),
                     ("group_spans", [[0, 4], [0, 4], [4, 78]]),
-                    ("layer_waits", [3, 77]),
                 ):
                     altered = copy.deepcopy(ranks)
                     altered[3][field] = bad
@@ -287,6 +375,13 @@ class HarnessTest(unittest.TestCase):
             self.assertIn("class GroupTransfer:", staging)
         else:
             self.assertNotIn("MLAComponentSource", src)
+            self.assertIn("transfer_layer(self, host_indices, device_indices, layer_id,", src)
+            self.assertNotIn(
+                "transfer_pages(self, host_indices, device_indices, TransferDirection.H2D)", src
+            )
+            self.assertIn(
+                "transfer_pages(self, host_indices, device_indices, TransferDirection.D2H)", src
+            )
 
 
 if __name__ == "__main__":

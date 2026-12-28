@@ -241,7 +241,7 @@ def manifest(model, args):
         order=args.order,
         host_backends={arm: "none" for arm in REVS},
         page_transfer="transfer_kv_dim_exchange/aclrt",
-        baseline="full-page SDMA (all layers)",
+        baseline="full-page SDMA (per layer)",
         indexer=args.indexer,
         hy4_adapter=model == "hy4",
         mode=args.mode,
@@ -406,7 +406,9 @@ def main():
     models = list(MODELS) if args.model == "both" else [args.model]
     specs = [manifest(m, args) for m in models]
     if args.mode == "plan":
-        print("Host backend: none (both arms). Main: all-layer SDMA. Dev: SDMA + sparse rows.")
+        print(
+            "Host backend: none (both arms). Main: per-layer SDMA. Dev: sparse rows, per-layer events."
+        )
         for spec in specs:
             print(
                 spec["model"],

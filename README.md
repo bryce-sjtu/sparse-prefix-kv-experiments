@@ -1,6 +1,6 @@
 # SGLang 稀疏前缀 KV 回载实验
 
-比较 Ascend 上的**全层 SDMA 回载**和**按 Top-K 稀疏回载**。[revisions.json](revisions.json) 固定 [官方 SGLang](https://github.com/sgl-project/sglang) 的 main 和 [开发分支](https://github.com/bryce-sjtu/sglang/tree/dev) 的两个提交。每次运行在临时源码副本里应用兼容改动，并保存 `compat.diff`。
+只比较两个支持层间计算与传输重叠的方案，分别是 **main 逐层全量 SDMA** 和 **dev 按 Top-K 稀疏回载**。`smoke` 和 `full` 都只启动这两组，不运行旧的全层 H2D 基线。[revisions.json](revisions.json) 固定 [官方 SGLang](https://github.com/sgl-project/sglang) 的 main 和 [开发分支](https://github.com/bryce-sjtu/sglang/tree/dev) 的两个提交。每次运行在临时源码副本里应用兼容改动，并保存 `compat.diff`。
 
 > **请重新打包，停用旧的 ACL 对照包。** 旧包会自行设置子进程的 Host 后端，仅在终端导出 `none` 无法修正旧包。曾出现整机失联的节点需由运维确认健康后再使用。切换传输路径尚未经过本版实卡验证，原故障的根因仍待确认。
 
@@ -9,10 +9,12 @@
 | 路径 | main + SDMA 适配 | dev |
 |---|---|---|
 | 预热写回 D2H | 全层整页 SDMA | 同左 |
-| 历史前缀回载 H2D | 第 0 层提交全部层的主 KV 和 Indexer K | 先用 SDMA 回载 Indexer K 和可选 scale |
-| 主 KV | 首层读取前等待整批全层传输 | CPU gather、锁页缓冲区 H2D、NPU scatter，整组提交、逐层就绪 |
+| 历史前缀回载 H2D | 每层提交全部命中页的主 KV，有 Indexer K 的层再提交对应的 K 和可选 scale | 先用 SDMA 回载 Indexer K 和可选 scale，主 KV 按 Top-K 选行 |
+| 逐层就绪 | HiCache 在本层所有拷贝入队后记录事件，计算流等本层事件 | CPU gather、锁页缓冲区 H2D、NPU scatter，整组提交、逐层就绪 |
 
-[兼容脚本](benchmarks/compat.py) 从已校验的 dev 归档中提取唯一共用的 `mla_sdma.py`，临时接入 main 的 MLA 池。main 保留原调度器和整页恢复策略。**此基线没有主线 AIV 逐层回载的层间重叠**。L2 仍可逐层发出回调，但底层只提交一次全层 H2D。报告中请标注 `main + bulk SDMA` 与 `dev + selective restore`，结果涵盖传输粒度和调度差异。
+[兼容脚本](benchmarks/compat.py) 保留 main 的 L2 传输流、逐层回调和等待逻辑，使用共用的 `mla_sdma.py` 写回历史，并把 [逐层适配器](benchmarks/layer_sdma.py) 接到 H2D。适配器把锁页池的页和层合并为一个维度，通过 `物理页号 × 存储层数 + 层槽号` 定位数据。主 KV 和紧凑 Indexer K 分别使用自身的层数和槽号，复用 Top-K 的层没有 Indexer K 时只搬主 KV。
+
+报告中请标注 `main + per-layer SDMA` 与 `dev + selective restore`。逐层 SDMA 会增加主机提交次数。两组均允许计算和后续层搬运交叠，实际重叠时间需通过设备时间线确认，结果不能直接代表官方默认 AIV 路径。
 
 本仓库只保存脚本、配置和版本号。输入、权重、日志、源码归档和实验结果均保留在本地。这里没有任何实卡性能结论。
 
@@ -23,7 +25,7 @@
 
 ## 1. 开发机上检查和打包
 
-使用 Python 3.10+、NumPy、Git、Bash 和 tar。仓库根目录执行下列命令。自测使用合成数据，无需权重或设备。源代码适配测试在带有两份 SGLang 归档的离线包中运行。
+使用 Python 3.10+、NumPy、Git、Bash 和 tar。仓库根目录执行下列命令。自测使用合成数据，无需权重或设备。安装 PyTorch 后会额外检查 CPU 张量逐层搬运结果。源代码适配测试在带有两份 SGLang 归档的离线包中运行。
 
 ```bash
 bash run.sh selftest
@@ -82,10 +84,10 @@ bash run.sh report --out results/910/full-native
 
 ### 950 的 GLM-5.3 对照
 
-在新包根目录执行。先运行 `verify`、`selftest`，确认 `plan` 输出 `Host backend: none (both arms)`。可通过 `AB_VENDOR_DIR` 指定自定义算子目录。单卡字节测试使用合成数据，覆盖 dev 的选行、补齐和整页写回，无法替代多卡验证。
+在新包根目录执行。先运行 `verify`、`selftest`，确认 `plan` 输出 `Host backend: none (both arms)` 和 `Main: per-layer SDMA`。旧的全层回载包和结果目录不能复用。可通过 `AB_VENDOR_DIR` 指定自定义算子目录。单卡字节测试使用合成数据，覆盖 dev 的选行、补齐和整页写回，无法替代 main 的多卡验证。
 
 ```bash
-bash run.sh plan --target 950 --indexer bf16 --cases cd-311
+bash run.sh plan --target 950 --indexer bf16 --cases cd-311 --repeats 1
 source configs/ascend_950/env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
 bash run.sh bytes --target 950
@@ -108,7 +110,9 @@ cat results/950/smoke-bf16/glm53/summary.json
 ## 3. 如何解读结果
 
 - 每条请求先写入历史前缀，再淘汰本引擎的设备缓存，保留 Host 副本。回放要求 Host 命中等于历史长度，HBM 命中为零。每次生成一个 token，计时不包含后续 decode。
-- 核对 `manifest.json` 中的 `host_backends`、`page_transfer` 和 `baseline`。每条记录的 `warmup_sdma_writes` 给出各 rank 预热时成功提交的 D2H 次数。回放时检查每个 rank 的 `sdma` 中恰有一次 H2D。dev 另外检查各组提交范围、逐层等待、是否发生全量回退。这些记录表明调用了相应的运行时接口，无法替代设备时间线。
+- 核对 `manifest.json` 中的 `host_backends`、`page_transfer` 和 `baseline`。新报告的 `summary.json` 应显示 `full-page SDMA (per layer)`。每条记录的 `warmup_sdma_writes` 给出各 rank 预热时成功提交的 D2H 次数。
+- main 的 `layer_copies` 记录每层事件前提交的 SDMA 接口调用次数。每层有一次主 KV 拷贝，`index_layers` 中的层额外调用一次搬运 Indexer K 和可选 scale。`layer_waits` 应依序覆盖全部层。单次全层 H2D 或空回调会导致检查失败。
+- dev 的 `sdma` 中应有一次 Indexer K 的 H2D。额外检查按组搬运的层范围、逐层等待和全量回退。稀疏主 KV 的行拷贝通过 staging 完成，单独记录。
 - TP16 下 cd-311 最后一个 rank 可能只有填充行。程序核对每个锚点实际使用的 Top-K 范围与有效 Query 数，只允许确实没有本地 Query 的组跳过选行。平均选择比例只包含实际提交的 rank 和组。
 - 第一次回放不计时。全量默认每个分组实测 5 次，按 case 计算中位耗时比 main/dev。大于 1 表示 dev 更快。计时为离线 Engine 的单 token 请求耗时，无法单独证明设备上的计算和传输重叠时长。
 - 结果目录包含 `manifest.json`、`jobs/`、`records/`、`paired.csv` 和 `summary.json`。相同参数再次运行可跳过已完成的 case。支持 `--order dev,main`、`--out`、`--cases` 和 `--repeats`。更换配置请使用新目录。报告可能包含内网路径和日志，不要提交到 GitHub。

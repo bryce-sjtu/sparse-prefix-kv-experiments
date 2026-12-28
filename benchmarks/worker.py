@@ -39,11 +39,15 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
     flush = Scheduler.flush_cache
     prefix_len = Req._compute_max_prefix_len
     sdma = []
+    layer_copies = []
     exchange = mla_sdma.transfer_kv_dim_exchange
 
     def observed_exchange(**kw):
         if kw["impl"] != "aclrt":
             raise RuntimeError("Expected legacy SDMA")
+        if arm == "main" and kw["direction"].name == "H2D":
+            if kw["device_k"].shape[0] != 1 or kw["host_k"].shape[1] != 1:
+                raise RuntimeError("Baseline H2D must load exactly one layer")
         exchange(**kw)
         sdma.append(kw["direction"].name)
 
@@ -64,6 +68,17 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         return n
 
     def observed(self, transfers, **kw):
+        record = kw.get("on_layer_done")
+        if arm == "main" and record is not None:
+            start = len(sdma)
+
+            def on_layer_done(layer):
+                nonlocal start
+                record(layer)
+                layer_copies.append([layer, sdma[start:].count("H2D")])
+                start = len(sdma)
+
+            kw["on_layer_done"] = on_layer_done
         done = submit(self, transfers, **kw)
         calls.append(
             (
@@ -74,7 +89,19 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         )
         return done
 
-    if arm == "dev":
+    if arm == "main":
+        from sglang.srt.managers.cache_controller import LayerLoadingEvent
+
+        wait_layer = LayerLoadingEvent.wait
+
+        def observed_layer_wait(self, layer_index):
+            wait_layer(self, layer_index)
+            # Indexer and attention can both wait on the same event.
+            if not layer_waits or layer_waits[-1] != layer_index:
+                layer_waits.append(layer_index)
+
+        LayerLoadingEvent.wait = observed_layer_wait
+    else:
         from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
             SelectiveKVRestore,
         )
@@ -142,6 +169,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         cmd = json.loads(marker.read_text())
         if cmd["op"] == "reset":
             sdma.clear()
+            layer_copies.clear()
             pending.clear()
             calls.clear()
             group_spans.clear()
@@ -178,6 +206,8 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             selective=getattr(tree, "selective_restore_groups", None) is not None,
             h2d=calls,
             sdma=sdma,
+            index_layers=list(pool._native_buffers.index_layer_indices),
+            layer_copies=layer_copies,
             group_spans=group_spans,
             layer_waits=layer_waits,
             restores=[
@@ -193,6 +223,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         )
         write(job / f"rank-{tp_rank}.json", stats)
         sdma.clear()
+        layer_copies.clear()
         calls.clear()
         group_spans.clear()
         layer_waits.clear()
@@ -262,7 +293,6 @@ def check_path(arm, case, cache, ranks, plan, total):
             or r["layout"] != "page_first_kv_split"
             or r["io"] != "kernel_ascend"
             or r["host_backend"] != "none"
-            or r["sdma"].count("H2D") != 1
             or r["selective"] != (arm == "dev")
             or r["main_dtype"] != cfg["main_dtype"]
             or r["index_dtype"] != index_dtype
@@ -270,10 +300,25 @@ def check_path(arm, case, cache, ranks, plan, total):
         ):
             raise RuntimeError(f"Unexpected pool configuration: {r}")
         if arm == "main":
-            if r["layers"] <= 1 or r["h2d"] != [[r["layers"], True, False]] or r["restores"]:
-                raise RuntimeError(f"Expected one all-layer SDMA restore on the L2 stream: {r}")
+            layers = list(range(r["layers"]))
+            index_layers = set(r["index_layers"])
+            if (
+                len(layers) <= 1
+                or r["h2d"] != [[len(layers), True, False]]
+                or r["restores"]
+                or not index_layers.issubset(layers)
+                or len(index_layers) != r["index_shape"][1]
+                or r["sdma"].count("H2D") != len(layers) + len(index_layers)
+                or r["layer_copies"] != [[i, 1 + int(i in index_layers)] for i in layers]
+                or r["layer_waits"] != layers
+            ):
+                raise RuntimeError(f"Missing per-layer SDMA copies, events or waits: {r}")
         else:
-            if r["h2d"] != [[1, False, False]] or len(r["restores"]) != 1:
+            if (
+                r["h2d"] != [[1, False, False]]
+                or r["sdma"].count("H2D") != 1
+                or len(r["restores"]) != 1
+            ):
                 raise RuntimeError(f"Missing private restore or extra H2D: {r}")
             s = r["restores"][0]
             if s["history"] != h or s["full"]:
@@ -398,6 +443,8 @@ def main():
             )
         if mla.transfer_pages is not mla_sdma.transfer_pages:
             raise RuntimeError("Wrong SDMA adapter")
+        if plan["arm"] == "main" and not callable(mla.transfer_layer):
+            raise RuntimeError("Missing layer SDMA adapter")
         from sgl_kernel_npu.operators.utils.registry import get_impl_by_name
 
         get_impl_by_name("data_move.transfer_kv_dim_exchange", "aclrt")

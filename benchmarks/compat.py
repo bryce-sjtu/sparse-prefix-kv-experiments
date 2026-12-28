@@ -1,4 +1,4 @@
-"""Legacy SDMA baseline and symmetric model adaptations for ephemeral exports."""
+"""Per-layer SDMA baseline and symmetric model adaptations for ephemeral exports."""
 
 import difflib
 import tarfile
@@ -24,21 +24,29 @@ def adapt(source, model, indexer):
         )
         f.write_text(new)
 
-    # Keep the pinned upstream revision intact. Share only the SDMA operator
-    # adapter with dev, never the selective restore or scheduler changes.
+    # Share the writeback operator with dev. Only main needs the layer adapter.
     if source.name == "main":
-        helper = "mem_cache/pool_host/mla_sdma.py"
+        common = "mem_cache/pool_host/mla_sdma.py"
         with tarfile.open(Path(__file__).resolve().parents[1] / "dev.tar.gz") as archive:
-            code = archive.extractfile("dev/python/sglang/srt/" + helper).read().decode()
-        compile(code, helper, "exec")
-        with (root / helper).open("x") as f:
-            f.write(code)
-        changes.extend(difflib.unified_diff([], code.splitlines(True), "/dev/null", "b/" + helper))
+            shared = archive.extractfile("dev/python/sglang/srt/" + common).read().decode()
+        layer = Path(__file__).with_name("layer_sdma.py")
+        for helper, code in (
+            (common, shared),
+            ("mem_cache/pool_host/layer_sdma.py", layer.read_text()),
+        ):
+            compile(code, helper, "exec")
+            with (root / helper).open("x") as f:
+                f.write(code)
+            changes.extend(
+                difflib.unified_diff([], code.splitlines(True), "/dev/null", "b/" + helper)
+            )
         edit(
             "mem_cache/pool_host/mla.py",
             (
                 "    from sgl_kernel_npu.operators.mem_cache import (",
                 """    from sgl_kernel_npu.operators.data_move import TransferDirection
+    from sglang.srt.mem_cache.pool_host import mla_sdma
+    from sglang.srt.mem_cache.pool_host.layer_sdma import transfer_layer
     from sglang.srt.mem_cache.pool_host.mla_sdma import transfer_pages
     from sgl_kernel_npu.operators.mem_cache import (""",
             ),
@@ -46,8 +54,7 @@ def adapt(source, model, indexer):
                 """            if self.layout == "page_first_kv_split":
                 transfer = transfer_kv_per_layer_kv_split_pf_lf""",
                 """            if self.layout == "page_first_kv_split":
-                if layer_id == 0:
-                    transfer_pages(self, host_indices, device_indices, TransferDirection.H2D)
+                transfer_layer(self, host_indices, device_indices, layer_id, TransferDirection.H2D, mla_sdma)
                 return""",
             ),
             (
