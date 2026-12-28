@@ -1,6 +1,8 @@
-"""Optional, symmetric model adaptations. Apply to an ephemeral export only."""
+"""Legacy SDMA baseline and symmetric model adaptations for ephemeral exports."""
 
 import difflib
+import tarfile
+from pathlib import Path
 
 
 def adapt(source, model, indexer):
@@ -21,6 +23,43 @@ def adapt(source, model, indexer):
             )
         )
         f.write_text(new)
+
+    # Keep the pinned upstream revision intact. Share only the SDMA operator
+    # adapter with dev, never the selective restore or scheduler changes.
+    if source.name == "main":
+        helper = "mem_cache/pool_host/mla_sdma.py"
+        with tarfile.open(Path(__file__).resolve().parents[1] / "dev.tar.gz") as archive:
+            code = archive.extractfile("dev/python/sglang/srt/" + helper).read().decode()
+        compile(code, helper, "exec")
+        with (root / helper).open("x") as f:
+            f.write(code)
+        changes.extend(difflib.unified_diff([], code.splitlines(True), "/dev/null", "b/" + helper))
+        edit(
+            "mem_cache/pool_host/mla.py",
+            (
+                "    from sgl_kernel_npu.operators.mem_cache import (",
+                """    from sgl_kernel_npu.operators.data_move import TransferDirection
+    from sglang.srt.mem_cache.pool_host.mla_sdma import transfer_pages
+    from sgl_kernel_npu.operators.mem_cache import (""",
+            ),
+            (
+                """            if self.layout == "page_first_kv_split":
+                transfer = transfer_kv_per_layer_kv_split_pf_lf""",
+                """            if self.layout == "page_first_kv_split":
+                if layer_id == 0:
+                    transfer_pages(self, host_indices, device_indices, TransferDirection.H2D)
+                return""",
+            ),
+            (
+                """        elif io_backend == "kernel_ascend":
+            if self.layout == "page_first_kv_split":
+                transfer = transfer_kv_all_layer_kv_split_lf_pf""",
+                """        elif io_backend == "kernel_ascend":
+            if self.layout == "page_first_kv_split":
+                transfer_pages(self, host_indices, device_indices, TransferDirection.D2H)
+                return""",
+            ),
+        )
 
     if indexer == "bf16":
         # Archived 32-head software stack. Preserve the packed FP8 main.

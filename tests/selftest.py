@@ -35,7 +35,8 @@ def example(arm, h):
             queries=[] if arm == "main" else [[0, False, 99], [4, False, 99]],
             io="kernel_ascend",
             layout="page_first_kv_split",
-            host_backend="acl" if arm == "main" else "none",
+            host_backend="none",
+            sdma=["D2H", "H2D"],
             selective=arm == "dev",
             h2d=[[78, True, False]] if arm == "main" else [[1, False, False]],
             group_spans=[] if arm == "main" else [[0, 4], [4, 78]],
@@ -122,7 +123,14 @@ class HarnessTest(unittest.TestCase):
             check(ranks)
             with self.assertRaises(RuntimeError):
                 check(ranks[:-1])
-            for field, wrong in (("remaining", 128), ("h2d", []), ("selective", arm != "dev")):
+            for field, wrong in (
+                ("remaining", 128),
+                ("h2d", []),
+                ("selective", arm != "dev"),
+                ("host_backend", "acl"),
+                ("sdma", []),
+                ("sdma", ["H2D", "H2D"]),
+            ):
                 altered = copy.deepcopy(ranks)
                 altered[1][field] = wrong
                 with self.assertRaises(RuntimeError):
@@ -154,11 +162,16 @@ class HarnessTest(unittest.TestCase):
             self.assertIn("--disable-overlap-schedule", argv)
             self.assertEqual("deepep" in argv, model == "glm53")
             self.assertIn("kernel_ascend", argv)
+
+    @patch.dict(os.environ, SGLANG_HICACHE_HOST_MEM_BACKEND="acl")
+    def test_sdma_only(self):
+        with self.assertRaisesRegex(RuntimeError, "BACKEND=none"):
+            worker.require_pinned_host()
         for arm in ab.REVS:
             env = ab.environment(arm, Path("."), Path("."))
-            self.assertEqual(
-                env["SGLANG_HICACHE_HOST_MEM_BACKEND"], "acl" if arm == "main" else "none"
-            )
+            self.assertEqual(env["SGLANG_HICACHE_HOST_MEM_BACKEND"], "none")
+            with patch.dict(os.environ, env):
+                worker.require_pinned_host()
             self.assertEqual(
                 env.get("SGLANG_ENABLE_NPU_HICACHE_SELECTIVE_RESTORE") == "1", arm == "dev"
             )
@@ -245,25 +258,35 @@ class HarnessTest(unittest.TestCase):
     )
     def test_adapters(self):
         for arm in ab.REVS:
-            with tempfile.TemporaryDirectory() as d:
-                subprocess.run(
-                    ["tar", "-xzf", str(ab.ROOT / (arm + ".tar.gz")), "-C", d, arm + "/python"],
-                    check=True,
-                )
-                root = Path(d) / arm
-                self.assertEqual(adapt(root, "glm53", "native"), "")
-                self.assertIn("bfloat16", adapt(root, "glm53", "bf16"))
-                self.assertIn("hy_gate", adapt(root, "hy4", "native"))
-                src = (root / "python/sglang/srt/mem_cache/pool_host/mla.py").read_text()
-                if arm == "dev":
-                    self.assertIn("def make_host_to_device_layer_loader", src)
-                    staging = (
-                        root / "python/sglang/srt/mem_cache/selective_kv_staging.py"
-                    ).read_text()
-                    self.assertIn("def submit_group(", staging)
-                    self.assertIn("class GroupTransfer:", staging)
-                else:
-                    self.assertNotIn("MLAComponentSource", src)
+            for model, indexer in (("glm53", "native"), ("glm53", "bf16"), ("hy4", "bf16")):
+                with (
+                    self.subTest(arm=arm, model=model, indexer=indexer),
+                    tempfile.TemporaryDirectory() as d,
+                ):
+                    self.check_export(arm, model, indexer, d)
+
+    def check_export(self, arm, model, indexer, d):
+        subprocess.run(
+            ["tar", "-xzf", str(ab.ROOT / (arm + ".tar.gz")), "-C", d, arm + "/python"],
+            check=True,
+        )
+        root = Path(d) / arm
+        diff = adapt(root, model, indexer)
+        self.assertEqual("bfloat16" in diff, indexer == "bf16")
+        self.assertEqual("hy_gate" in diff, model == "hy4")
+        self.assertEqual("mla_sdma.py" in diff, arm == "main")
+        src = (root / "python/sglang/srt/mem_cache/pool_host/mla.py").read_text()
+        helper = (root / "python/sglang/srt/mem_cache/pool_host/mla_sdma.py").read_text()
+        self.assertIn('impl="aclrt"', helper)
+        self.assertIn("TransferDirection.H2D", src)
+        self.assertIn("TransferDirection.D2H", src)
+        if arm == "dev":
+            self.assertIn("def make_host_to_device_layer_loader", src)
+            staging = (root / "python/sglang/srt/mem_cache/selective_kv_staging.py").read_text()
+            self.assertIn("def submit_group(", staging)
+            self.assertIn("class GroupTransfer:", staging)
+        else:
+            self.assertNotIn("MLAComponentSource", src)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,18 @@
 # SGLang 稀疏前缀 KV 回载实验
 
-比较 Ascend 上原生 HiCache 与按 Top-K 选择主 KV 行的实现。实验代码和模型运行时独立管理。[revisions.json](revisions.json) 固定 [官方 SGLang](https://github.com/sgl-project/sglang) 的 main 和 [开发分支](https://github.com/bryce-sjtu/sglang/tree/dev) 的两个提交。分支向前推进时，已有结果仍能追溯到具体源码。
+比较 Ascend 上的**全层 SDMA 回载**和**按 Top-K 稀疏回载**。[revisions.json](revisions.json) 固定 [官方 SGLang](https://github.com/sgl-project/sglang) 的 main 和 [开发分支](https://github.com/bryce-sjtu/sglang/tree/dev) 的两个提交。每次运行在临时源码副本里应用兼容改动，并保存 `compat.diff`。
+
+> **请重新打包，停用旧的 ACL 对照包。** 旧包会自行设置子进程的 Host 后端，仅在终端导出 `none` 无法修正旧包。曾出现整机失联的节点需由运维确认健康后再使用。切换传输路径尚未经过本版实卡验证，原故障的根因仍待确认。
+
+两个分组均使用 `kernel_ascend`、`page_first_kv_split` 和 `SGLANG_HICACHE_HOST_MEM_BACKEND=none`，Host 池使用普通锁页内存。整页读写显式调用 `transfer_kv_dim_exchange(impl="aclrt")`。这里的 `aclrt` 指运行时 SDMA 拷贝，不注册供 AIV 直接访问的 Host 映射。环境必须提供这个旧算子。遇到接口不兼容时停止，不要切回 `acl`。
+
+| 路径 | main + SDMA 适配 | dev |
+|---|---|---|
+| 预热写回 D2H | 全层整页 SDMA | 同左 |
+| 历史前缀回载 H2D | 第 0 层提交全部层的主 KV 和 Indexer K | 先用 SDMA 回载 Indexer K 和可选 scale |
+| 主 KV | 首层读取前等待整批全层传输 | CPU gather、锁页缓冲区 H2D、NPU scatter，整组提交、逐层就绪 |
+
+[兼容脚本](benchmarks/compat.py) 从已校验的 dev 归档中提取唯一共用的 `mla_sdma.py`，临时接入 main 的 MLA 池。main 保留原调度器和整页恢复策略。**此基线没有主线 AIV 逐层回载的层间重叠**。L2 仍可逐层发出回调，但底层只提交一次全层 H2D。报告中请标注 `main + bulk SDMA` 与 `dev + selective restore`，结果涵盖传输粒度和调度差异。
 
 本仓库只保存脚本、配置和版本号。输入、权重、日志、源码归档和实验结果均保留在本地。这里没有任何实卡性能结论。
 
@@ -17,6 +29,8 @@
 bash run.sh selftest
 git clone --branch dev https://github.com/bryce-sjtu/sglang.git ../sglang-dev
 python3 scripts/package.py --sglang ../sglang-dev --inputs /path/to/inputs
+# 同时导出两组模型输入时用下面这条替换上一条
+python3 scripts/package.py --sglang ../sglang-dev --inputs /path/to/inputs --model both
 ```
 
 已有 SGLang 仓库且包含两个固定提交时，可以直接指定其路径。输入目录可以沿用旧对照包的 `inputs/`。默认导出 GLM-5.3，加入 `--model both` 可同时携带 HY4。若只有历史 A 组的原始 CSV 和 token 文件，可先用以下命令在本地生成相同结构。
@@ -66,14 +80,35 @@ bash run.sh full --target 910
 bash run.sh report --out results/910/full-native
 ```
 
-950 可选用 [环境脚本](configs/ascend_950/env.sh)，自定义算子目录通过 `AB_VENDOR_DIR` 指定。使用 8 个已分配设备和相应权重，将目标改为 `--target 950`。HY4 另外指定 `--model hy4` 和 `HY4_MODEL`。仅 950 支持 `--indexer bf16`。BF16 和 HY4 适配均在两个分组的临时副本内执行，差异记录在 `compat.diff`。HY4 的门控、sink 和量化 attention 接口尚需独立实卡验证。
+### 950 的 GLM-5.3 对照
+
+在新包根目录执行。先运行 `verify`、`selftest`，确认 `plan` 输出 `Host backend: none (both arms)`。可通过 `AB_VENDOR_DIR` 指定自定义算子目录。单卡字节测试使用合成数据，覆盖 dev 的选行、补齐和整页写回，无法替代多卡验证。
+
+```bash
+bash run.sh plan --target 950 --indexer bf16 --cases cd-311
+source configs/ascend_950/env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0
+bash run.sh bytes --target 950
+```
+
+两项字节测试均通过且确认整机健康后，使用已分配的 8 个设备。先检查导入，再回放一个 GLM-5.3 请求。每个 rank 默认申请 16 GiB Host 池，另需为权重、通信和系统预留内存。不要复用旧结果目录。
+
+```bash
+export GLM53_MODEL=/path/to/glm53
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+bash run.sh imports --target 950 --indexer bf16
+bash run.sh smoke --target 950 --indexer bf16
+cat results/950/smoke-bf16/glm53/summary.json
+```
+
+仅 950 支持 `--indexer bf16`，主 KV 保持 FP8。使用 HY4 时需携带两份输入、设置 `HY4_MODEL` 并加上 `--model hy4`。BF16 和 HY4 适配对两个分组同时生效。HY4 的门控、sink 和量化 attention 接口及原生 MX scale 搬运仍需实卡验证。
 
 运行器在启动前检查设备进程。设备占用或无法确认空闲时会退出。这项检查不能代替调度器的独占分配。脚本不会终止其他用户的进程、重置设备或清理系统缓存。遇到整机失联、复位等异常应暂停实验并联系运维。
 
 ## 3. 如何解读结果
 
 - 每条请求先写入历史前缀，再淘汰本引擎的设备缓存，保留 Host 副本。回放要求 Host 命中等于历史长度，HBM 命中为零。每次生成一个 token，计时不包含后续 decode。
-- 主线使用 ACL 注册的 Host 内存，检查逐层回调与独立传输流。dev 使用普通 pinned Host 内存，检查 Indexer K 回载、各组提交范围、逐层等待以及是否发生全量回退。两组 Host 后端有差异，速度变化不能全部归因于整组提交。
+- 核对 `manifest.json` 中的 `host_backends`、`page_transfer` 和 `baseline`。每条记录的 `warmup_sdma_writes` 给出各 rank 预热时成功提交的 D2H 次数。回放时检查每个 rank 的 `sdma` 中恰有一次 H2D。dev 另外检查各组提交范围、逐层等待、是否发生全量回退。这些记录表明调用了相应的运行时接口，无法替代设备时间线。
 - TP16 下 cd-311 最后一个 rank 可能只有填充行。程序核对每个锚点实际使用的 Top-K 范围与有效 Query 数，只允许确实没有本地 Query 的组跳过选行。平均选择比例只包含实际提交的 rank 和组。
 - 第一次回放不计时。全量默认每个分组实测 5 次，按 case 计算中位耗时比 main/dev。大于 1 表示 dev 更快。计时为离线 Engine 的单 token 请求耗时，无法单独证明设备上的计算和传输重叠时长。
 - 结果目录包含 `manifest.json`、`jobs/`、`records/`、`paired.csv` 和 `summary.json`。相同参数再次运行可跳过已完成的 case。支持 `--order dev,main`、`--out`、`--cases` 和 `--repeats`。更换配置请使用新目录。报告可能包含内网路径和日志，不要提交到 GitHub。

@@ -14,12 +14,19 @@ def write(path, payload):
     tmp.replace(path)
 
 
+def require_pinned_host():
+    if os.environ.get("SGLANG_HICACHE_HOST_MEM_BACKEND") != "none":
+        raise RuntimeError("The SDMA comparison requires SGLANG_HICACHE_HOST_MEM_BACKEND=none")
+
+
 def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
     # Executed in each of the scheduler processes, before Engine init.
+    require_pinned_host()
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler import Scheduler, run_scheduler_process
     from sglang.srt.mem_cache.base_prefix_cache import EvictParams
     from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
+    from sglang.srt.mem_cache.pool_host import mla, mla_sdma
 
     job = Path(os.environ["AB_JOB"])
     arm = os.environ["AB_ARM"]
@@ -31,6 +38,23 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
     submit = L2TransferEngine.submit_host_to_device
     flush = Scheduler.flush_cache
     prefix_len = Req._compute_max_prefix_len
+    sdma = []
+    exchange = mla_sdma.transfer_kv_dim_exchange
+
+    def observed_exchange(**kw):
+        if kw["impl"] != "aclrt":
+            raise RuntimeError("Expected legacy SDMA")
+        exchange(**kw)
+        sdma.append(kw["direction"].name)
+
+    def reject_mapped_transfer(*args, **kwargs):
+        raise RuntimeError("Mapped-host transfers are disabled in the SDMA comparison")
+
+    mla_sdma.transfer_kv_dim_exchange = observed_exchange
+    mla.transfer_kv_all_layer_kv_split_lf_pf = reject_mapped_transfer
+    mla.transfer_kv_per_layer_kv_split_pf_lf = reject_mapped_transfer
+    mla.transfer_kv_all_layer_kv_split = reject_mapped_transfer
+    mla.transfer_kv_per_layer_kv_split = reject_mapped_transfer
 
     def capped_prefix(self, input_len):
         n = prefix_len(self, input_len)
@@ -117,6 +141,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             return flush(self, *a, **kw)
         cmd = json.loads(marker.read_text())
         if cmd["op"] == "reset":
+            sdma.clear()
             pending.clear()
             calls.clear()
             group_spans.clear()
@@ -152,6 +177,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             io=pool.io_backend,
             selective=getattr(tree, "selective_restore_groups", None) is not None,
             h2d=calls,
+            sdma=sdma,
             group_spans=group_spans,
             layer_waits=layer_waits,
             restores=[
@@ -166,6 +192,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             ],
         )
         write(job / f"rank-{tp_rank}.json", stats)
+        sdma.clear()
         calls.clear()
         group_spans.clear()
         layer_waits.clear()
@@ -234,7 +261,8 @@ def check_path(arm, case, cache, ranks, plan, total):
             r["remaining"]
             or r["layout"] != "page_first_kv_split"
             or r["io"] != "kernel_ascend"
-            or r["host_backend"] != ("acl" if arm == "main" else "none")
+            or r["host_backend"] != "none"
+            or r["sdma"].count("H2D") != 1
             or r["selective"] != (arm == "dev")
             or r["main_dtype"] != cfg["main_dtype"]
             or r["index_dtype"] != index_dtype
@@ -243,7 +271,7 @@ def check_path(arm, case, cache, ranks, plan, total):
             raise RuntimeError(f"Unexpected pool configuration: {r}")
         if arm == "main":
             if r["layers"] <= 1 or r["h2d"] != [[r["layers"], True, False]] or r["restores"]:
-                raise RuntimeError(f"Missing native per-layer transfer with events: {r}")
+                raise RuntimeError(f"Expected one all-layer SDMA restore on the L2 stream: {r}")
         else:
             if r["h2d"] != [[1, False, False]] or len(r["restores"]) != 1:
                 raise RuntimeError(f"Missing private restore or extra H2D: {r}")
@@ -312,7 +340,10 @@ def run(engine, job, plan):
         ready = control(engine, job, "evict", tp)
         if any(r["evicted"] < history for r in ready):
             raise RuntimeError("Warm prefix not entirely present before L1 eviction")
+        if any(r["host_backend"] != "none" or "D2H" not in r["sdma"] for r in ready):
+            raise RuntimeError("Missing SDMA write-through during warmup")
         result["prepared"] = ready[0]
+        result["warmup_sdma_writes"] = [r["sdma"].count("D2H") for r in ready]
         for rep in range(plan["repeats"] + 1):
             rid = f"replay-{history}-{cid}-{rep}-{uuid.uuid4().hex}"
             params = sample.copy()
@@ -336,6 +367,7 @@ def run(engine, job, plan):
 def main():
     import importlib.util
 
+    require_pinned_host()
     job = Path(os.environ["AB_JOB"])
     plan = json.loads((job / "plan.json").read_text())
     expected = Path(os.environ["AB_SOURCE"]) / "python/sglang/__init__.py"
@@ -350,7 +382,7 @@ def main():
         import argparse
         from importlib import import_module
 
-        from sglang.srt.mem_cache.pool_host import mla
+        from sglang.srt.mem_cache.pool_host import mla, mla_sdma
         from sglang.srt.server_args import ServerArgs
 
         parser = argparse.ArgumentParser()
@@ -364,17 +396,17 @@ def main():
                 import_module("sgl_kernel_npu.operators.attention"),
                 "kv_quant_sparse_flash_attention",
             )
+        if mla.transfer_pages is not mla_sdma.transfer_pages:
+            raise RuntimeError("Wrong SDMA adapter")
+        from sgl_kernel_npu.operators.utils.registry import get_impl_by_name
+
+        get_impl_by_name("data_move.transfer_kv_dim_exchange", "aclrt")
         if plan["arm"] == "dev":
             staging = import_module("sglang.srt.mem_cache.selective_kv_staging")
             getattr(staging.SelectiveKVStaging, "submit_group")
             getattr(staging.GroupTransfer, "wait")
             if not hasattr(mla.MLAComponentSource, "make_host_to_device_layer_loader"):
                 raise RuntimeError("Selective component does not implement the L2 loader")
-        else:
-            getattr(
-                import_module("sgl_kernel_npu.operators.mem_cache.memfabric.host_memory"),
-                "register_acl_host_memory",
-            )
         print("Import preflight passed. No model loaded.")
         return
 

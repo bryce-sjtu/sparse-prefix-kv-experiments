@@ -179,7 +179,7 @@ def environment(arm, src, job):
         PYTHONUNBUFFERED="1",
         HF_HUB_OFFLINE="1",
         TRANSFORMERS_OFFLINE="1",
-        SGLANG_HICACHE_HOST_MEM_BACKEND="acl" if arm == "main" else "none",
+        SGLANG_HICACHE_HOST_MEM_BACKEND="none",
     )
     return env
 
@@ -239,7 +239,9 @@ def manifest(model, args):
         revisions=REVS,
         cases=cases,
         order=args.order,
-        host_backends={"main": "acl", "dev": "none"},
+        host_backends={arm: "none" for arm in REVS},
+        page_transfer="transfer_kv_dim_exchange/aclrt",
+        baseline="full-page SDMA (all layers)",
         indexer=args.indexer,
         hy4_adapter=model == "hy4",
         mode=args.mode,
@@ -404,6 +406,7 @@ def main():
     models = list(MODELS) if args.model == "both" else [args.model]
     specs = [manifest(m, args) for m in models]
     if args.mode == "plan":
+        print("Host backend: none (both arms). Main: all-layer SDMA. Dev: SDMA + sparse rows.")
         for spec in specs:
             print(
                 spec["model"],
