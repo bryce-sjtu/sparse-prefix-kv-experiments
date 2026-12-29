@@ -44,6 +44,8 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
     layer_copies = []
     run_info = {}
     submit_us = []
+    background = []
+    group_leads = []
     sparse_chunks = []
     exchange = mla_sdma.transfer_kv_dim_exchange
 
@@ -88,7 +90,11 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             kw["on_layer_done"] = on_layer_done
         start_ns = time.perf_counter_ns()
         done = submit(self, transfers, **kw)
-        submit_us.append((time.perf_counter_ns() - start_ns) / 1000)
+        elapsed_us = (time.perf_counter_ns() - start_ns) / 1000
+        if kw.get("layer_events") is not None:
+            background.append((done.finish_event, elapsed_us))
+        else:
+            submit_us.append(elapsed_us)
         calls.append(
             (
                 kw["transfer_layer_id_max"],
@@ -117,6 +123,9 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
 
         def observed_layer_wait(self, layer_index):
             wait_layer(self, layer_index)
+            if layer_index == 0 and getattr(self, "pending", None) is not None:
+                if self.pending.first_wait_ns is None:
+                    self.pending.first_wait_ns = time.perf_counter_ns()
             # Indexer and attention can both wait on the same event.
             waits = layer_waits if arm == "main" else index_waits
             if not waits or waits[-1] != layer_index:
@@ -152,6 +161,12 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         # Record only CPU metadata. No additional device synchronization.
         submit_group = SelectiveKVStaging.submit_group
         wait = GroupTransfer.wait
+        record_group = GroupTransfer.record
+
+        def observed_record(self, layer):
+            if layer == self.layers[-1]:
+                self.tail_record_ns = time.perf_counter_ns()
+            record_group(self, layer)
 
         def observed_group(self, *args, **kwargs):
             group = submit_group(self, *args, **kwargs)
@@ -161,10 +176,16 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
 
         def observed_wait(self, layer):
             event = wait(self, layer)
+            if len(self.layers) > 1:
+                if layer == self.layers[0]:
+                    self.first_wait_ns = time.perf_counter_ns()
+                elif layer == self.layers[-1]:
+                    group_leads.append((self.tail_record_ns - self.first_wait_ns) / 1000)
             layer_waits.append(layer)
             return event
 
         SelectiveKVStaging.submit_group = observed_group
+        GroupTransfer.record = observed_record
         GroupTransfer.wait = observed_wait
         release = SelectiveKVRestore.release
 
@@ -193,6 +214,8 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         if cmd["op"] == "reset":
             run_info.clear()
             submit_us.clear()
+            background.clear()
+            group_leads.clear()
             sparse_chunks.clear()
             sdma.clear()
             layer_copies.clear()
@@ -209,6 +232,15 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             return False
         tree = self.tree_cache
         pool = tree.cache_controller.mem_pool_host.anchor_entry.host_pool
+        # Read the worker's timing after the timed request, never in forward.
+        dispatch_us, lead_us = [], []
+        for task, elapsed_us in background:
+            task.job.result()
+            if task.worker == task.caller or task.first_wait_ns is None:
+                raise RuntimeError("Missing background submission or first-layer wait")
+            dispatch_us.append(elapsed_us)
+            submit_us.append((task.end_ns - task.start_ns) / 1000)
+            lead_us.append((task.last_record_ns - task.first_wait_ns) / 1000)
         n = int(tree.full_evictable_size())
         evicted = tree.evict(EvictParams(num_tokens=n)).num_tokens_evicted if n else 0
         stats = dict(
@@ -233,6 +265,9 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             selective=getattr(tree, "selective_restore_groups", None) is not None,
             h2d=calls,
             h2d_submit_us=submit_us,
+            h2d_dispatch_us=dispatch_us,
+            h2d_layer0_lead_us=lead_us,
+            group_lead_us=group_leads,
             page_runs=run_info,
             staging_groups=sparse_chunks,
             sdma=sdma,
@@ -255,6 +290,8 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         write(job / f"rank-{tp_rank}.json", stats)
         run_info.clear()
         submit_us.clear()
+        background.clear()
+        group_leads.clear()
         sparse_chunks.clear()
         sdma.clear()
         layer_copies.clear()
@@ -335,6 +372,11 @@ def check_path(arm, case, cache, ranks, plan, total):
         ):
             raise RuntimeError(f"Unexpected pool configuration: {r}")
         layered_index = plan.get("index_h2d") == "per_layer_2d"
+        if plan.get("background_h2d") and any(
+            len(r.get(key, [])) != 1
+            for key in ("h2d_dispatch_us", "h2d_submit_us", "h2d_layer0_lead_us")
+        ):
+            raise RuntimeError("Expected one background L2 submission and a first-layer wait")
         if arm == "main" or layered_index:
             layers = list(range(r["layers"]))
             index_layers = set(r["index_layers"])
@@ -387,6 +429,10 @@ def check_path(arm, case, cache, ranks, plan, total):
                 raise RuntimeError(f"Inconsistent per-layer query evidence: {r}")
             ends = starts[1:] + [r["layers"]]
             spans = [[a, end] for (a, _, n), end in zip(queries, ends) if n]
+            if plan.get("background_h2d") and len(r["group_lead_us"]) != sum(
+                end - start > 1 for start, end in spans
+            ):
+                raise RuntimeError("Missing sparse group submission timing")
             waits = [layer for a, end in spans for layer in range(a, end)]
             if "chunk_size" in plan and r["staging_groups"] != [
                 [plan["chunk_size"], s["selected"][str(a)], end - a] for a, end in spans

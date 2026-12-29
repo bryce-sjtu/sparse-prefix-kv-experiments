@@ -248,6 +248,7 @@ def manifest(model, args):
         ),
         main_h2d="memcpy2d_async" if args.indexer == "bf16" else "legacy",
         index_h2d="per_layer_2d" if args.indexer == "bf16" else "legacy",
+        background_h2d=args.indexer == "bf16",
         chunk_size=args.chunk_size or (16384 if args.target == "950" else 4096),
         indexer=args.indexer,
         hy4_adapter=model == "hy4",

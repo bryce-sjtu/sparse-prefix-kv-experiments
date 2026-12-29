@@ -262,7 +262,9 @@ def main():
     models = list(ab.MODELS) if args.model == "both" else [args.model]
     specs = build_plan(models, args.plan, args.full_only)
     if args.plan:
-        print("TP8, BF16 per-layer Indexer K, FP8 main KV, page-first SDMA, 5 repeats per arm")
+        print(
+            "TP8, BF16 per-layer Indexer K, FP8 main KV, background L2 + sparse staging, 5 repeats per arm"
+        )
         print("Single device: bytes")
         for name, start, end in batches(specs):
             if name == "hy4-full" and start == 0:

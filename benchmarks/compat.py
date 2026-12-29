@@ -89,6 +89,10 @@ def adapt(source, model, indexer, chunk_size=16384):
     if source.name == "dev" and indexer == "bf16":
         adapt_selective_index(edit)
     if indexer == "bf16":
+        install(
+            "mem_cache/background_h2d.py", Path(__file__).with_name("background_h2d.py").read_text()
+        )
+        adapt_background_h2d(edit)
         # Archived 32-head software stack. Preserve the packed FP8 main.
         edit(
             "hardware_backend/npu/kv_capability.py",
@@ -277,6 +281,46 @@ def prepare_dcp_extend_metadata_npu""",
     return "".join(changes)
 
 
+def adapt_background_h2d(edit):
+    edit(
+        "mem_cache/l2_transfer.py",
+        (
+            "    def submit_host_to_device(",
+            """    def submit_host_to_device(self, transfers, *, layer_events=None, **kwargs):
+        if layer_events is None:
+            return self._submit_on_stream(transfers, **kwargs)
+        from sglang.srt.mem_cache.background_h2d import submit_background
+
+        return submit_background(self, device_module, transfers, layer_events, kwargs)
+
+    def _submit_on_stream(""",
+        ),
+    )
+    edit(
+        "managers/cache_controller.py",
+        (
+            "        self._num_layers = num_layers",
+            """        self._num_layers = num_layers
+        self.pending = None""",
+        ),
+        (
+            "        device_module.current_stream().wait_event(self.load_events[layer_index])",
+            """        if self.pending is not None:
+            self.pending.wait_recorded(layer_index)
+        device_module.current_stream().wait_event(self.load_events[layer_index])""",
+        ),
+        (
+            "        return self.load_events[-1]",
+            "        return self.pending or self.load_events[-1]",
+        ),
+        (
+            "            on_layer_done=producer_event.complete,",
+            """            on_layer_done=producer_event.complete,
+            layer_events=producer_event,""",
+        ),
+    )
+
+
 def adapt_selective_index(edit):
     """Give private restores the same SDMA loader and per-layer fences as main."""
     edit(
@@ -300,6 +344,47 @@ def adapt_selective_index(edit):
     edit(
         "hardware_backend/npu/attention/selective_kv_restore.py",
         (
+            "        self._group_bytes_per_layer = 0",
+            """        self._group_bytes_per_layer = 0
+        self._planning = None""",
+        ),
+        (
+            "        return partial(_submit_rows, layer_id, pending, cpu_mask, ready)",
+            """        from sglang.srt.mem_cache.background_h2d import schedule_rows
+
+        return schedule_rows(pending, partial(_submit_rows, layer_id, pending, cpu_mask, ready))""",
+        ),
+        (
+            "def _submit_rows(layer_id, pending, cpu_mask, ready):",
+            "def _submit_rows(layer_id, pending, cpu_mask, ready, *, background=False):",
+        ),
+        (
+            """    except RuntimeError:
+        logger.exception(
+            "Sparse KV group submission failed; restoring the full main KV"
+        )""",
+            """    except RuntimeError:
+        if background:
+            raise
+        logger.exception("Sparse KV group submission failed")""",
+        ),
+        (
+            "    def _wait_for_copies(self):",
+            """    def _wait_for_copies(self):
+        if self._planning is not None:
+            # Forward aborted before the Q projection joined the planning job.
+            self._planning.exception()
+            self._planning = None""",
+        ),
+        (
+            "        self._index_ready.wait()\n        try:",
+            """        if self._planning is not None:
+            self._planning.result()
+            self._planning = None
+        self._index_ready.wait()
+        try:""",
+        ),
+        (
             """        completion = self.controller.l2_transfer_engine.submit_host_to_device(
             [transfer], transfer_layer_id_max=1
         )""",
@@ -312,7 +397,8 @@ def adapt_selective_index(edit):
             on_layer_done = self._index_layers.complete
         # Keep the transfer's tail event for release, fallback and materialization.
         completion = self.controller.l2_transfer_engine.submit_host_to_device(
-            [transfer], transfer_layer_id_max=count, on_layer_done=on_layer_done
+            [transfer], transfer_layer_id_max=count, on_layer_done=on_layer_done,
+            layer_events=self._index_layers if component == "index" else None,
         )""",
         ),
         (

@@ -9,14 +9,17 @@ import os
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
-from analysis.summarize import slowest_submit_ms, summarize
+from analysis.summarize import median_lead_ms, slowest_submit_ms, summarize
 from benchmarks import ab, overnight, quick950, worker
+from benchmarks.background_h2d import PendingLayers
 from benchmarks.compat import adapt
 from benchmarks.layer_sdma import layer_indices, page_runs, transfer_layer
 
@@ -54,6 +57,49 @@ def example(arm, h):
 
 
 class HarnessTest(unittest.TestCase):
+    def test_background_first_layer_does_not_wait_for_tail(self):
+        allow_tail, finished = Event(), Event()
+        pending = PendingLayers(2)
+        seen = []
+
+        def submit(publish):
+            publish(0)
+            if not allow_tail.wait(5):
+                raise TimeoutError("First layer stalled behind the tail")
+            publish(1)
+            return SimpleNamespace(finish_event=SimpleNamespace(query=finished.is_set))
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending.start(pool, submit, seen.append)
+            try:
+                pending.wait_recorded(0)
+                self.assertEqual(seen, [0])
+                self.assertFalse(pending.query())
+                self.assertNotEqual(pending.worker, pending.caller)
+            finally:
+                allow_tail.set()
+            pending.wait_recorded(1)
+            self.assertFalse(pending.query())
+            finished.set()
+            self.assertTrue(pending.query())
+
+    def test_background_failure_wakes_consumers(self):
+        def fail(publish):
+            publish(0)
+            raise RuntimeError("SDMA failed")
+
+        pending = PendingLayers(3)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending.start(pool, fail, lambda layer: None)
+            pending.wait_recorded(0)
+            with self.assertRaisesRegex(RuntimeError, "SDMA failed"):
+                pending.job.result(timeout=5)
+            for gate in pending.recorded[1:]:
+                with self.assertRaisesRegex(RuntimeError, "SDMA failed"):
+                    gate.result(timeout=1)
+            with self.assertRaisesRegex(RuntimeError, "SDMA failed"):
+                pending.query()
+
     def test_overnight_pairing(self):
         def manifest(model, args):
             count = ab.MODELS[model][1]
@@ -366,6 +412,8 @@ class HarnessTest(unittest.TestCase):
             for a, b in (([900, 600], [400]), ([600], [4000]), ([8000], [1200]))
         ]
         self.assertEqual(slowest_submit_ms(runs), 4.0)
+        self.assertEqual(median_lead_ms(runs, "h2d_submit_us"), 0.9)
+        self.assertIsNone(median_lead_ms(runs))
 
     def test_invalid(self):
         h = 100000
@@ -545,6 +593,8 @@ class HarnessTest(unittest.TestCase):
         root = Path(d) / arm
         chunk_size = 8192 if model == "hy4" else 16384
         diff = adapt(root, model, indexer, chunk_size)
+        self.assertEqual("def _submit_on_stream(" in diff, indexer == "bf16")
+        self.assertEqual("return schedule_rows(" in diff, arm == "dev" and indexer == "bf16")
         self.assertEqual(
             "+                indexer_kv_dtype=torch.bfloat16," in diff, indexer == "bf16"
         )

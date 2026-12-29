@@ -15,12 +15,15 @@ def percentile(xs, p):
     return xs[lo] + (at - lo) * (xs[min(lo + 1, len(xs) - 1)] - xs[lo])
 
 
-def slowest_submit_ms(repeats):
-    if not repeats[0]["ranks"][0].get("h2d_submit_us"):
+def slowest_submit_ms(repeats, field="h2d_submit_us"):
+    if not repeats[0]["ranks"][0].get(field):
         return None
-    return st.median(
-        max(sum(rank["h2d_submit_us"]) for rank in rep["ranks"]) / 1000 for rep in repeats
-    )
+    return st.median(max(sum(rank[field]) for rank in rep["ranks"]) / 1000 for rep in repeats)
+
+
+def median_lead_ms(repeats, field="h2d_layer0_lead_us"):
+    values = [x for rep in repeats for rank in rep["ranks"] for x in rank.get(field, [])]
+    return st.median(values) / 1000 if values else None
 
 
 def summarize(folder):
@@ -97,6 +100,11 @@ def summarize(folder):
                 mean_rank_group_selected_fraction=st.mean(chosen),
                 main_submit_ms_slowest_rank=slowest_submit_ms(pair[0]["repeats"]),
                 dev_index_submit_ms_slowest_rank=slowest_submit_ms(pair[1]["repeats"]),
+                main_dispatch_ms=slowest_submit_ms(pair[0]["repeats"], "h2d_dispatch_us"),
+                dev_index_dispatch_ms=slowest_submit_ms(pair[1]["repeats"], "h2d_dispatch_us"),
+                main_layer0_lead_ms=median_lead_ms(pair[0]["repeats"]),
+                dev_index_layer0_lead_ms=median_lead_ms(pair[1]["repeats"]),
+                dev_group_lead_ms=median_lead_ms(pair[1]["repeats"], "group_lead_us"),
                 dev_index_mean_2d_calls=st.mean(r["calls"] for r in index_runs)
                 if index_runs
                 else None,
@@ -120,6 +128,7 @@ def summarize(folder):
         baseline=plan["baseline"],
         main_h2d=plan.get("main_h2d"),
         index_h2d=plan.get("index_h2d"),
+        background_h2d=plan.get("background_h2d", False),
         chunk_size=plan.get("chunk_size"),
         planned=len(plan["cases"]),
         paired=len(rows),

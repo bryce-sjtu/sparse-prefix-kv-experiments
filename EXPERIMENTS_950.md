@@ -1,15 +1,17 @@
 # Ascend 950 全量对照和夜间运行手册
 
+**本轮启用后台逐层提交。** 即使已经生成过 `f6a3aa815f` 夜跑包，也要从最新提交重新生成目录。新旧结果分别保存。启动命令不变。
+
 今晚优先拿到 GLM-5.3 和 HY4 的配对 TTFT。共 346 个模型请求，每条 main 和 dev 各测 5 次，**全量共 3460 次计时**。两组串行使用同一组 8 张卡。上次 GLM 单模型全量约用 5 小时 32 分。本轮增加了分批重启开销，HY4 耗时还未知，一晚可能跑不完。每批都保存累计对照结果。
 
 ## 内网更新
 
-在已克隆的 [实验仓库](https://github.com/bryce-sjtu/sparse-prefix-kv-experiments) 根目录执行。激活之前成功运行 GLM 的 Python、CANN 和 ATB 环境。把 `OLD` 改为上次**已解压**的双模型包目录，内含 `SHA256SUMS`、两份源码归档和 `inputs/`。可以复用 `a01602c138`、`7a01a9cbb5`、`c5e29dfc67` 或 `3e0be669ec` 的归档与输入。
+在已克隆的 [实验仓库](https://github.com/bryce-sjtu/sparse-prefix-kv-experiments) 根目录执行。激活之前成功运行 GLM 的 Python、CANN 和 ATB 环境。把 `OLD` 改为上次**已解压**的双模型包目录，内含 `SHA256SUMS`、两份源码归档和 `inputs/`。可以复用 `f6a3aa815f`、`a01602c138`、`7a01a9cbb5`、`c5e29dfc67` 或 `3e0be669ec` 的归档与输入。
 
 ```bash
 git pull --ff-only origin main
 export PYTHON_BIN="$(command -v python3)"
-OLD=/path/to/prefix-kv-both-a01602c138
+OLD=/path/to/prefix-kv-both-f6a3aa815f
 "$PYTHON_BIN" scripts/package.py --reuse-bundle "$OLD" --model both
 ```
 
@@ -20,7 +22,7 @@ cd "dist/prefix-kv-both-$(git rev-parse HEAD | cut -c1-10)"
 bash run.sh overnight950 --plan
 ```
 
-计划预览校验两个源码版本和 163 + 183 条输入，不访问设备。后续命令都在这个新版离线包根目录执行。只有这里的脚本包含本轮实验队列。
+确认计划预览出现 `background L2 + sparse staging`。预览校验两个源码版本和 163 + 183 条输入，不访问设备。后续命令都在这个新版离线包根目录执行。只有这里的脚本包含本轮实验队列。
 
 ## 今晚启动
 
@@ -50,7 +52,7 @@ tail -f results/950/night.log
 
 | 顺序 | 实验 | 范围和目的 |
 |---|---|---|
-| 1 | 单卡 BF16 字节检查 | 第一张卡，检查主 KV 和 Indexer K 全量路径、独立 Indexer K 逐层回载及未选组件 |
+| 1 | 单卡 BF16 字节检查 | 第一张卡，检查后台全量、独立 Indexer K、稀疏主 KV 分块与未选行、Host 释放 |
 | 2 | GLM-5.3 前 3 条 | `cd-311`、`cd-85`、`lb-66ebd3ba5a08c7b9b35e0446`，复核此前三个选行比例不同的样本 |
 | 3 | HY4 单卡 MoE 和前 3 条 | 两组专家激活检查，再跑 `cd-311`、`cd-341` 和上面同名的 LongBench 样本。HY4 清单中没有 `cd-85` |
 | 4 | GLM-5.3 余下 4 批，每批 40 条 | 最终 163 条，含 InfiniteBench Code.Debug 96 条、LongBench v2 67 条 |
@@ -83,7 +85,29 @@ cat "$OUT/hy4-full/hy4/summary.json"
 | 首 token 差异 | `first_token_agree` 小于 5 时查 `main_tokens/dev_tokens` 和 `main_unique/dev_unique`。差异会记录并提示，保留样本继续测。首 token 一致仅验证首步输出 |
 | 传输证据 | `index_h2d=per_layer_2d`。单段且 78 个物理 Indexer K 层时，`main_mean_2d_calls=156`，`dev_index_mean_2d_calls=78`。分段和层数变化都会影响调用数 |
 
-`main_submit_ms_slowest_rank` 含主 KV 和 Indexer K，`dev_index_submit_ms_slowest_rank` 只含 Indexer K。二者都是 Host 调用耗时，可能包含排队等待。CPU 仍需提交完所有层的 Indexer K 才能启动当前 forward。要判断第 1 层 attention 和后续层传输是否同时执行，需要设备时间线。这里的 TTFT 只覆盖生成第一个 token。
+## 如何判断前台是否提前返回
+
+先确认两份 `summary.json` 的 `background_h2d=true`。两组都在前台记录起始依赖，把整次 L2 提交交给本 rank 的后台线程，前台随即可进入 forward。每层计算只需要本层事件。dev 的主 KV 依赖 Top-K，掩码回传后由另一条后台线程选行、分组搬运并逐层记录事件。整次 L2 完成通知用于保护缓存回收。
+
+```text
+main 前台      派发 → forward → 等 L0 事件 → L0 计算 → 等 L1 事件 → L1 计算 …
+main 后台             L0 主 KV + Indexer K → L1 主 KV + Indexer K → …
+
+dev  前台      派发 → forward → 等 L0 索引 → Top-K → Q 投影 → 等 L0 主 KV → attention …
+dev  索引线程          L0 Indexer K → L1 Indexer K → L2 Indexer K → …
+dev  主 KV 线程                                等掩码 → 选行 → L0 → L1 → …
+```
+
+按请求看 `paired.csv`。前三项中，main 包含两个组件，dev 的 L2 只搬 Indexer K。
+
+| 字段 | 含义 |
+|---|---|
+| `main_dispatch_ms`、`dev_index_dispatch_ms` | 前台调用到任务返回，按每轮最慢 rank 取中位数 |
+| `main_submit_ms_slowest_rank`、`dev_index_submit_ms_slowest_rank` | 后台开始执行到完成全部层的提交，包含准备和可能的排队等待，取每轮最慢 rank 的中位数 |
+| `main_layer0_lead_ms`、`dev_index_layer0_lead_ms` | 后台记录末层事件的时间减去前台发出首层等待并返回的时间，取各 rank 和轮次的中位数。正值表明首层等待返回时，后续提交还在进行 |
+| `dev_group_lead_ms` | 组内末层事件开始记录与首层等待返回的时间差，跨多层组、rank 和轮次取中位数。没有多层共享组时留空 |
+
+提前量为零或负时，可能是后台早已提交完，也可能存在其他阻塞。查看原始 `records` 中各 rank 的 `h2d_dispatch_us`、`h2d_submit_us`、`h2d_layer0_lead_us` 和 `group_lead_us`。上述指标只描述 CPU 时序。判断 SDMA 和 attention 在设备上重叠多久仍需 NPU 时间线。TTFT 只覆盖生成第一个 token。
 
 优先保留 `$OUT/glm53-full-report.tar.gz`、`$OUT/hy4-full-report.tar.gz`。补充实验的报告名带 `reverse`、`chunk8192`、`chunk4096`。单卡检查在 `$OUT/bytes/` 和 `$OUT/hy4-moe/`，微基准在 `$OUT/quick-*/<编号>/`。这些报告和日志可能包含内网路径，请在授权环境内保存。
 
@@ -114,7 +138,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 bash run.sh quick950 --bench --repeats 5
 ```
 
-每进程一张卡，CPU 屏障同步起跑，无 TP 通信。4 层、791 页，每页 128 个 token。合成选行量为 6459 和 13224，位置由固定随机种子生成。独立运行输出到 `results/950/quick/<编号>/`。只有全部进程通过校验才写 `summary.json`。
+微基准直接调用传输函数，单独测量提交成本，不经过模型的后台队列。每进程一张卡，CPU 屏障同步起跑，无 TP 通信。4 层、791 页，每页 128 个 token。合成选行量为 6459 和 13224，位置由固定随机种子生成。独立运行输出到 `results/950/quick/<编号>/`。只有全部进程通过校验才写 `summary.json`。
 
 - `median_slowest_submit_ms` 统计从开始调用到 Host 函数返回，包含准备、排队和函数内部的等待。`median_slowest_ms` 统计到设备同步返回。两项分别按每轮最慢进程取中位数，原始配对值见 `device-*.json` 中的 `submit_ms` 和 `ms`。
 - 对比 `full.legacy`、`full.paired_runs` 和 `index.paired_runs`。后两者的二维行数分别是 6328 和 3164。将对应提交毫秒数乘 1000 再除以行数，对照不同进程数下的每行微秒数，检查并发争用假设。

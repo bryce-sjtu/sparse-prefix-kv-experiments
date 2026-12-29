@@ -27,9 +27,9 @@ if __name__ == "__main__":
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from tests.page_first_sdma import check_layer_loader
 
-        check_layer_loader("npu")
+        check_layer_loader("npu", through_l2=True)
         check_layer_loader("npu", index_only=True, through_l2=True)
-        print("PASS: BF16 per-layer Indexer K, main KV untouched, host released")
+        print("PASS: background full, Indexer K and sparse main KV, host released")
         sys.exit(0)
     path = src / "test/registered/npu/basic_function/HiCache/test_npu_selective_kv_restore_data.py"
     case = runpy.run_path(str(path))["TestSelectiveKVDataNPU"]
