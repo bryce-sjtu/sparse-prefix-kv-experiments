@@ -40,6 +40,9 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
     prefix_len = Req._compute_max_prefix_len
     sdma = []
     layer_copies = []
+    run_info = {}
+    submit_us = []
+    sparse_chunks = []
     exchange = mla_sdma.transfer_kv_dim_exchange
 
     def observed_exchange(**kw):
@@ -75,11 +78,15 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             def on_layer_done(layer):
                 nonlocal start
                 record(layer)
+                if layer == 0 and run_info:
+                    run_info["first_layer_submit_us"] = (time.perf_counter_ns() - start_ns) / 1000
                 layer_copies.append([layer, sdma[start:].count("H2D")])
                 start = len(sdma)
 
             kw["on_layer_done"] = on_layer_done
+        start_ns = time.perf_counter_ns()
         done = submit(self, transfers, **kw)
+        submit_us.append((time.perf_counter_ns() - start_ns) / 1000)
         calls.append(
             (
                 kw["transfer_layer_id_max"],
@@ -91,6 +98,18 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
 
     if arm == "main":
         from sglang.srt.managers.cache_controller import LayerLoadingEvent
+        from sglang.srt.mem_cache.pool_host import layer_sdma
+
+        copy_runs = layer_sdma.copy_runs
+
+        def observed_runs(host, device, runs, stream):
+            copy_runs(host, device, runs, stream)
+            if not run_info:
+                run_info.update(pages=sum(n for _, _, n in runs), segments=len(runs), calls=0)
+            run_info["calls"] += len(runs)
+            sdma.append("H2D")
+
+        layer_sdma.copy_runs = observed_runs
 
         wait_layer = LayerLoadingEvent.wait
 
@@ -115,7 +134,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
 
         restore = attention.restore_selected_main_kv
 
-        def observed_restore(layer_id, topk, forward_batch):
+        def observed_restore(layer_id, topk, forward_batch, **kwargs):
             local = bool(getattr(forward_batch, "npu_indexer_topk_is_local", False))
             lengths = (
                 forward_batch.npu_dsa_token_shard_plan.query_lens
@@ -123,7 +142,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
                 else forward_batch.extend_seq_lens_cpu
             )
             queries.append([layer_id, local, sum(lengths)])
-            return restore(layer_id, topk, forward_batch)
+            return restore(layer_id, topk, forward_batch, **kwargs)
 
         attention.restore_selected_main_kv = observed_restore
 
@@ -134,6 +153,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         def observed_group(self, *args, **kwargs):
             group = submit_group(self, *args, **kwargs)
             group_spans.append([group.layers.start, group.layers.stop])
+            sparse_chunks.append([self.chunk_size, len(args[0]), len(group.layers)])
             return group
 
         def observed_wait(self, layer):
@@ -168,6 +188,9 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             return flush(self, *a, **kw)
         cmd = json.loads(marker.read_text())
         if cmd["op"] == "reset":
+            run_info.clear()
+            submit_us.clear()
+            sparse_chunks.clear()
             sdma.clear()
             layer_copies.clear()
             pending.clear()
@@ -205,6 +228,9 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             io=pool.io_backend,
             selective=getattr(tree, "selective_restore_groups", None) is not None,
             h2d=calls,
+            h2d_submit_us=submit_us,
+            page_runs=run_info,
+            staging_groups=sparse_chunks,
             sdma=sdma,
             index_layers=list(pool._native_buffers.index_layer_indices),
             layer_copies=layer_copies,
@@ -222,6 +248,9 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             ],
         )
         write(job / f"rank-{tp_rank}.json", stats)
+        run_info.clear()
+        submit_us.clear()
+        sparse_chunks.clear()
         sdma.clear()
         layer_copies.clear()
         calls.clear()
@@ -302,6 +331,15 @@ def check_path(arm, case, cache, ranks, plan, total):
         if arm == "main":
             layers = list(range(r["layers"]))
             index_layers = set(r["index_layers"])
+            if plan.get("main_h2d") == "memcpy2d_async":
+                runs = r["page_runs"]
+                if (
+                    not runs
+                    or runs["pages"] * r["main_shape"][2] != h
+                    or not 1 <= runs["segments"] <= runs["pages"]
+                    or runs["calls"] != runs["segments"] * (len(layers) + len(index_layers))
+                ):
+                    raise RuntimeError(f"Incorrect per-layer 2D SDMA coverage: {runs}")
             if (
                 len(layers) <= 1
                 or r["h2d"] != [[len(layers), True, False]]
@@ -342,6 +380,10 @@ def check_path(arm, case, cache, ranks, plan, total):
             ends = starts[1:] + [r["layers"]]
             spans = [[a, end] for (a, _, n), end in zip(queries, ends) if n]
             waits = [layer for a, end in spans for layer in range(a, end)]
+            if "chunk_size" in plan and r["staging_groups"] != [
+                [plan["chunk_size"], s["selected"][str(a)], end - a] for a, end in spans
+            ]:
+                raise RuntimeError("Sparse main KV staging differs from the recorded plan")
             if (
                 sorted(map(int, s["selected"])) != [a for a, _ in spans]
                 or (spans and not any(0 < v < h for v in s["selected"].values()))
@@ -445,6 +487,10 @@ def main():
             raise RuntimeError("Wrong SDMA adapter")
         if plan["arm"] == "main" and not callable(mla.transfer_layer):
             raise RuntimeError("Missing layer SDMA adapter")
+        if plan["arm"] == "main" and plan["main_h2d"] == "memcpy2d_async":
+            from sglang.srt.mem_cache.pool_host import layer_sdma
+
+            layer_sdma.memcpy2d_async()
         from sgl_kernel_npu.operators.utils.registry import get_impl_by_name
 
         get_impl_by_name("data_move.transfer_kv_dim_exchange", "aclrt")

@@ -241,7 +241,13 @@ def manifest(model, args):
         order=args.order,
         host_backends={arm: "none" for arm in REVS},
         page_transfer="transfer_kv_dim_exchange/aclrt",
-        baseline="full-page SDMA (per layer)",
+        baseline=(
+            "page-first per-layer SDMA (paired runs)"
+            if args.indexer == "bf16"
+            else "full-page SDMA (per layer)"
+        ),
+        main_h2d="memcpy2d_async" if args.indexer == "bf16" else "legacy",
+        chunk_size=args.chunk_size or (16384 if args.target == "950" else 4096),
         indexer=args.indexer,
         hy4_adapter=model == "hy4",
         mode=args.mode,
@@ -266,7 +272,7 @@ def launch(folder, spec, arm):
     with tempfile.TemporaryDirectory(prefix="export-", dir=folder) as temp:
         subprocess.run(["tar", "-xzf", str(ROOT / (arm + ".tar.gz")), "-C", temp], check=True)
         src = Path(temp) / arm
-        changes = adapt(src, spec["model"], spec["indexer"])
+        changes = adapt(src, spec["model"], spec["indexer"], spec["chunk_size"])
         (job / "compat.diff").write_text(changes)
         command = [sys.executable, "-u", str(ROOT / "benchmarks" / "worker.py")]
         if spec["mode"] == "imports":
@@ -366,6 +372,12 @@ def main():
     p.add_argument("--order", choices=["main,dev", "dev,main"], default="main,dev")
     p.add_argument("--cases", help="Comma-separated case IDs, for plan/full")
     p.add_argument("--repeats", type=int)
+    p.add_argument(
+        "--chunk-size",
+        type=int,
+        choices=(4096, 8192, 16384),
+        help="Maximum selected main-KV rows per dev staging chunk",
+    )
     p.add_argument("--host-gb", type=int, default=16)
     p.add_argument("--mem-fraction", type=float)
     p.add_argument("--out", type=Path)
@@ -391,8 +403,8 @@ def main():
     if args.mode == "verify":
         return
     if args.mode == "bytes":
-        if args.model != "glm53" or args.indexer != "native" or args.cases:
-            p.error("bytes runs synthetic dev tests. Pass only --target and optional --out")
+        if args.model != "glm53" or args.indexer != "native" or args.cases or args.chunk_size:
+            p.error("bytes runs synthetic KV tests. Pass only --target and optional --out")
         run_bytes(args)
         return
     if args.cases and args.mode not in ("plan", "full"):
@@ -419,6 +431,10 @@ def main():
                 spec["indexer"],
                 "HY4 adapter:",
                 spec["hy4_adapter"],
+                "main H2D:",
+                spec["main_h2d"],
+                "dev chunk:",
+                spec["chunk_size"],
             )
             print(" ".join(spec["argv"]))
         return

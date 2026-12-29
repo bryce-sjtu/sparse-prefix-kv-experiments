@@ -1,4 +1,4 @@
-"""Execute the two NPU tests in the pinned dev export on one assigned chip."""
+"""Check the sparse path and the 950 page-first baseline on one assigned chip."""
 
 import os
 import runpy
@@ -29,3 +29,9 @@ if __name__ == "__main__":
     results = unittest.TextTestRunner(verbosity=2).run(suite)
     if results.testsRun != 2 or results.skipped or not results.wasSuccessful():
         raise SystemExit("Both KV tests must run and pass")
+    if target == "950":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from tests.page_first_sdma import check_layer_loader
+
+        check_layer_loader("npu")
+        print("PASS: page-first asynchronous 2D SDMA, layer events and untouched pages")

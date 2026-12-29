@@ -18,7 +18,7 @@ import numpy as np
 from analysis.summarize import summarize
 from benchmarks import ab, worker
 from benchmarks.compat import adapt
-from benchmarks.layer_sdma import layer_indices, transfer_layer
+from benchmarks.layer_sdma import layer_indices, page_runs, transfer_layer
 
 
 def example(arm, h):
@@ -54,6 +54,41 @@ def example(arm, h):
 
 
 class HarnessTest(unittest.TestCase):
+    def test_paired_page_runs(self):
+        def idx(values):
+            return SimpleNamespace(numpy=lambda: np.array(values))
+
+        src = idx([4, 5, 6, 7, 0, 1, 2, 3])
+        dst = idx([0, 1, 2, 3, 4, 5, 8, 9])
+        self.assertEqual(page_runs(src, dst, 2, 4, 5), ((2, 0, 2), (0, 2, 1), (1, 4, 1)))
+        for bad in ([2, 3, 2, 3], [0, 1, 2, 1], [10, 11, 6, 7], [-2, -1, 0, 1]):
+            with self.assertRaises(ValueError):
+                page_runs(idx([0, 1, 2, 3]), idx(bad), 2, 4, 5)
+
+    def test_async_layer_pitch(self):
+        import ctypes
+
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("Optional CPU tensor test requires torch")
+        from tests.page_first_sdma import check_layer_loader
+
+        def copy(dst, dpitch, src, spitch, width, height, direction, stream):
+            self.assertEqual((dpitch, direction, stream), (width, 1, 73))
+            self.assertEqual(spitch, width * (4 if width == 128 * 656 else 2))
+            for i in range(height):
+                ctypes.memmove(dst + i * dpitch, src + i * spitch, width)
+            return 0
+
+        npu = SimpleNamespace(current_stream=lambda: SimpleNamespace(npu_stream=73))
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch("benchmarks.layer_sdma.memcpy2d_async", return_value=copy) as calls,
+        ):
+            check_layer_loader("cpu")
+            self.assertEqual(calls.call_count, 6)
+
     def test_physical_page_mapping(self):
         # Physical pages 2 and 0, logical layer 4 at compact index slot 1.
         tokens = np.array([8, 9, 10, 11, 0, 1, 2, 3], dtype=np.int64)
@@ -187,6 +222,31 @@ class HarnessTest(unittest.TestCase):
                 self.assertTrue((base / "paired.csv").exists())
                 ab.report(base)
                 self.assertTrue((base.parent / (model + "-report.tar.gz")).exists())
+
+    def test_950_run_and_chunk_evidence(self):
+        h = 1024
+        case = dict(history=h, suffix=99)
+        plan = dict(
+            target="950",
+            profile=ab.profile("950"),
+            indexer="bf16",
+            main_h2d="memcpy2d_async",
+            chunk_size=8192,
+        )
+        for arm in ("main", "dev"):
+            ranks = example(arm, h)
+            for rank in ranks:
+                rank.update(index_dtype="torch.bfloat16", index_scale_dtype=None)
+                rank["page_runs"] = dict(pages=8, segments=3, calls=240)
+                rank["staging_groups"] = [[8192, 12, 4], [8192, 9, 74]]
+            cache = dict(host=h, device=0)
+            worker.check_path(arm, case, cache, ranks, plan, h)
+            if arm == "main":
+                ranks[0]["page_runs"]["calls"] -= 1
+            else:
+                ranks[0]["staging_groups"][0][0] = 4096
+            with self.assertRaises(RuntimeError):
+                worker.check_path(arm, case, cache, ranks, plan, h)
 
     def test_invalid(self):
         h = 100000
@@ -360,13 +420,15 @@ class HarnessTest(unittest.TestCase):
             check=True,
         )
         root = Path(d) / arm
-        diff = adapt(root, model, indexer)
+        chunk_size = 8192 if model == "hy4" else 16384
+        diff = adapt(root, model, indexer, chunk_size)
         self.assertEqual("bfloat16" in diff, indexer == "bf16")
         self.assertEqual("hy_gate" in diff, model == "hy4")
         if model == "hy4":
             model_path = root / "python/sglang/srt/models/hunyuan_v4.py"
             norms = [
-                node for node in ast.walk(ast.parse(model_path.read_text()))
+                node
+                for node in ast.walk(ast.parse(model_path.read_text()))
                 if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "RMSNorm"
             ]
             self.assertEqual(len(norms), 4)
@@ -385,8 +447,10 @@ class HarnessTest(unittest.TestCase):
             staging = (root / "python/sglang/srt/mem_cache/selective_kv_staging.py").read_text()
             self.assertIn("def submit_group(", staging)
             self.assertIn("class GroupTransfer:", staging)
+            self.assertIn(f"DEFAULT_CHUNK_SIZE = {chunk_size}", staging)
         else:
             self.assertNotIn("MLAComponentSource", src)
+            self.assertEqual("return make_layer_loader(self, mla_sdma)" in src, indexer == "bf16")
             self.assertIn("transfer_layer(self, host_indices, device_indices, layer_id,", src)
             self.assertNotIn(
                 "transfer_pages(self, host_indices, device_indices, TransferDirection.H2D)", src

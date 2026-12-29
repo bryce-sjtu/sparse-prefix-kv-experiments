@@ -5,7 +5,7 @@ import tarfile
 from pathlib import Path
 
 
-def adapt(source, model, indexer):
+def adapt(source, model, indexer, chunk_size=16384):
     root = source / "python/sglang/srt"
     changes = []
 
@@ -68,6 +68,24 @@ def adapt(source, model, indexer):
             ),
         )
 
+        if indexer == "bf16":
+            edit(
+                "mem_cache/pool_host/mla.py",
+                (
+                    "    def load_to_device_per_layer(",
+                    """    def make_host_to_device_layer_loader(self):
+        from sglang.srt.mem_cache.pool_host.layer_sdma import make_layer_loader
+
+        return make_layer_loader(self, mla_sdma)
+
+    def load_to_device_per_layer(""",
+                ),
+            )
+    elif chunk_size != 16384:
+        edit(
+            "mem_cache/selective_kv_staging.py",
+            ("DEFAULT_CHUNK_SIZE = 16384", f"DEFAULT_CHUNK_SIZE = {chunk_size}"),
+        )
     if indexer == "bf16":
         # Archived 32-head software stack. Preserve the packed FP8 main.
         edit(

@@ -4,7 +4,7 @@
 
 > **请重新打包，停用旧的 ACL 对照包。** 旧包会自行设置子进程的 Host 后端，仅在终端导出 `none` 无法修正旧包。曾出现整机失联的节点需由运维确认健康后再使用。切换传输路径尚未经过本版实卡验证，原故障的根因仍待确认。
 
-两个分组均使用 `kernel_ascend`、`page_first_kv_split` 和 `SGLANG_HICACHE_HOST_MEM_BACKEND=none`，Host 池使用普通锁页内存。整页读写显式调用 `transfer_kv_dim_exchange(impl="aclrt")`。这里的 `aclrt` 指运行时 SDMA 拷贝，不注册供 AIV 直接访问的 Host 映射。环境必须提供这个旧算子。遇到接口不兼容时停止，不要切回 `acl`。
+两个分组均使用 `kernel_ascend`、`page_first_kv_split` 和 `SGLANG_HICACHE_HOST_MEM_BACKEND=none`，Host 池使用普通锁页内存。两侧写回与 dev 的 Indexer K 整批回载沿用 `transfer_kv_dim_exchange(impl="aclrt")`。950 BF16 的 main 逐层回载使用 CANN Runtime 的 `aclrtMemcpy2dAsync`。这两种 SDMA 调用都不注册 AIV 可直接访问的 Host 映射。遇到接口不兼容时停止，不要切回 `acl`。
 
 | 路径 | main + SDMA 适配 | dev |
 |---|---|---|
@@ -12,7 +12,9 @@
 | 历史前缀回载 H2D | 每层提交全部命中页的主 KV，有 Indexer K 的层再提交对应的 K 和可选 scale | 先用 SDMA 回载 Indexer K 和可选 scale，主 KV 按 Top-K 选行 |
 | 逐层就绪 | HiCache 在本层所有拷贝入队后记录事件，计算流等本层事件 | CPU gather、锁页缓冲区 H2D、NPU scatter，整组提交、逐层就绪 |
 
-[兼容脚本](benchmarks/compat.py) 保留 main 的 L2 传输流、逐层回调和等待逻辑，使用共用的 `mla_sdma.py` 写回历史，并把 [逐层适配器](benchmarks/layer_sdma.py) 接到 H2D。适配器把锁页池的页和层合并为一个维度，通过 `物理页号 × 存储层数 + 层槽号` 定位数据。主 KV 和紧凑 Indexer K 分别使用自身的层数和槽号，复用 Top-K 的层没有 Indexer K 时只搬主 KV。
+[兼容脚本](benchmarks/compat.py) 保留固定 main 的调度、Host 布局、L2 传输流、逐层回调和等待逻辑，只在传输入口接入 [SDMA 适配器](benchmarks/layer_sdma.py)。950 使用 `--indexer bf16` 时，每次 L2 提交只计算一次物理页段。源、目标页号都连续递增才合并。每层复用上游的层视图，用 Host 实际页跨度作为源 pitch、单页有效字节数作为目标 pitch、段内页数作为 height，向当前 H2D 流异步提交。主 KV 和 Indexer K 使用各自的层槽号。单段、78 层且每层有 Indexer K 时共 156 次二维调用。碎片会增加调用数。910 与原生量化 Indexer 继续使用原有逐层适配。
+
+dev 保持 Indexer K 的存储、回载和首层等待不变。主 KV 的选行掩码在独立索引流异步回传到可复用的锁页缓冲，提交独立的 Q 投影后才等待掩码。每个 Top-K 组在同一流上复用一份设备暂存，CPU gather 通过平移源视图复用同组行索引。950 默认每块最多 16384 行，910 默认 4096 行。可用 `--chunk-size 4096`、`8192` 或 `16384` 对照；只影响 dev 主 KV。
 
 报告中请标注 `main + per-layer SDMA` 与 `dev + selective restore`。逐层 SDMA 会增加主机提交次数。两组均允许计算和后续层搬运交叠，实际重叠时间需通过设备时间线确认，结果不能直接代表官方默认 AIV 路径。
 
@@ -84,7 +86,7 @@ bash run.sh report --out results/910/full-native
 
 ### 950 的 GLM-5.3 对照
 
-在新包根目录执行。先运行 `verify`、`selftest`，确认 `plan` 输出 `Host backend: none (both arms)` 和 `Main: per-layer SDMA`。旧的全层回载包和结果目录不能复用。可通过 `AB_VENDOR_DIR` 指定自定义算子目录。单卡字节测试使用合成数据，覆盖 dev 的选行、补齐和整页写回，无法替代 main 的多卡验证。
+在新包根目录执行。先运行 `verify`、`selftest`，确认 `plan` 输出 `Host backend: none (both arms)` 和 `main H2D: memcpy2d_async`。请使用新结果目录。可通过 `AB_VENDOR_DIR` 指定自定义算子目录。950 单卡字节测试还会用真实的二维 SDMA 接口检查跨层跨度、乱序页、紧凑 Indexer K、未选中的页与逐层事件。
 
 ```bash
 bash run.sh plan --target 950 --indexer bf16 --cases cd-311 --repeats 1
@@ -93,7 +95,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0
 bash run.sh bytes --target 950
 ```
 
-两项字节测试均通过且确认整机健康后，使用已分配的 8 个设备。先检查导入，再回放一个 GLM-5.3 请求。每个 rank 默认申请 16 GiB Host 池，另需为权重、通信和系统预留内存。不要复用旧结果目录。
+两项 dev 测试及 `PASS: page-first asynchronous 2D SDMA` 均通过且确认整机健康后，使用已分配的 8 个设备。先检查导入，再回放一个 GLM-5.3 请求。每个 rank 默认申请 16 GiB Host 池，另需为权重、通信和系统预留内存。
 
 ```bash
 export GLM53_MODEL=/path/to/glm53
@@ -103,15 +105,27 @@ bash run.sh smoke --target 950 --indexer bf16
 cat results/950/smoke-bf16/glm53/summary.json
 ```
 
-仅 950 支持 `--indexer bf16`，主 KV 保持 FP8。使用 HY4 时需携带两份输入、设置 `HY4_MODEL` 并加上 `--model hy4`。BF16 和 HY4 适配对两个分组同时生效。HY4 的门控、sink 和量化 attention 接口及原生 MX scale 搬运仍需实卡验证。
+仅 950 支持 `--indexer bf16`，主 KV 保持 FP8。HY4 需要带两份输入的包。两个导出树对称应用 ModelSlim 的 RMSNorm 关键字传参修正，包括可选的投影后归一化。导入预检不构造模型，HY4 的门控、sink 和量化 attention 接口仍需实卡验证。
+
+```bash
+export HY4_MODEL=/path/to/hy4
+bash run.sh imports --target 950 --indexer bf16 --model hy4
+bash run.sh smoke --target 950 --indexer bf16 --model hy4
+# GLM-5.3 三条不同选行量的请求，各 5 轮
+bash run.sh full --target 950 --indexer bf16 --model glm53 \
+  --cases cd-311,cd-85,lb-66ebd3ba5a08c7b9b35e0446 --repeats 5 \
+  --chunk-size 16384 --out results/950/glm53-3cases-16k
+bash run.sh report --out results/950/glm53-3cases-16k
+```
 
 运行器在启动前检查设备进程。设备占用或无法确认空闲时会退出。这项检查不能代替调度器的独占分配。脚本不会终止其他用户的进程、重置设备或清理系统缓存。遇到整机失联、复位等异常应暂停实验并联系运维。
 
 ## 3. 如何解读结果
 
 - 每条请求先写入历史前缀，再淘汰本引擎的设备缓存，保留 Host 副本。回放要求 Host 命中等于历史长度，HBM 命中为零。每次生成一个 token，计时不包含后续 decode。
-- 核对 `manifest.json` 中的 `host_backends`、`page_transfer` 和 `baseline`。新报告的 `summary.json` 应显示 `full-page SDMA (per layer)`。每条记录的 `warmup_sdma_writes` 给出各 rank 预热时成功提交的 D2H 次数。
-- main 的 `layer_copies` 记录每层事件前提交的 SDMA 接口调用次数。每层有一次主 KV 拷贝，`index_layers` 中的层额外调用一次搬运 Indexer K 和可选 scale。`layer_waits` 应依序覆盖全部层。单次全层 H2D 或空回调会导致检查失败。
+- 核对 `manifest.json` 中的 `host_backends`、`main_h2d` 和 `chunk_size`。950 BF16 的 `summary.json` 应显示 `page-first per-layer SDMA (paired runs)`。每条记录的 `warmup_sdma_writes` 给出各 rank 预热时成功提交的 D2H 次数。
+- main 的 `layer_copies` 记录每层事件前提交的组件数。950 BF16 另记 `page_runs` 中的总页数、连续段数、二维 Runtime 调用数和首层提交耗时。`layer_waits` 应依序覆盖全部层。单次全层 H2D 或空回调会导致检查失败。
+- `paired.csv` 的 `main_submit_ms_slowest_rank` 是每轮最慢 rank 的 Host 提交耗时再取中位数，不包含显式设备同步。`dev_mean_main_chunks` 按实际组行数和块上限计算，`dev_main_fraction` 按组层数加权，仅计主 KV。
 - dev 的 `sdma` 中应有一次 Indexer K 的 H2D。额外检查按组搬运的层范围、逐层等待和全量回退。稀疏主 KV 的行拷贝通过 staging 完成，单独记录。
 - TP16 下 cd-311 最后一个 rank 可能只有填充行。程序核对每个锚点实际使用的 Top-K 范围与有效 Query 数，只允许确实没有本地 Query 的组跳过选行。平均选择比例只包含实际提交的 rank 和组。
 - 第一次回放不计时。全量默认每个分组实测 5 次，按 case 计算中位耗时比 main/dev。大于 1 表示 dev 更快。计时为离线 Engine 的单 token 请求耗时，无法单独证明设备上的计算和传输重叠时长。

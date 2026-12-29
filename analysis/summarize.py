@@ -59,6 +59,20 @@ def summarize(folder):
             for rank in r["ranks"]
             for n in rank["restores"][0]["selected"].values()
         ]
+        baseline = [r["ranks"] for r in pair[0]["repeats"]]
+        sparse = [rank for r in pair[1]["repeats"] for rank in r["ranks"]]
+        # Host submission latency, not device completion. Old reports lack timers.
+        submit_ms = None
+        if baseline[0][0].get("h2d_submit_us"):
+            submit_ms = st.median(
+                max(sum(rank["h2d_submit_us"]) for rank in ranks) / 1000 for ranks in baseline
+            )
+        runs = [rank["page_runs"] for ranks in baseline for rank in ranks if rank.get("page_runs")]
+        chunks = [
+            sum(((n + cap - 1) // cap) * layers for cap, n, layers in rank["staging_groups"])
+            for rank in sparse
+            if "staging_groups" in rank
+        ]
         rows.append(
             dict(
                 case=key,
@@ -77,6 +91,16 @@ def summarize(folder):
                 dev_tokens=str(tokens[1]),
                 active_rank_groups=len(chosen),
                 mean_rank_group_selected_fraction=st.mean(chosen),
+                main_submit_ms_slowest_rank=submit_ms,
+                main_mean_segments=st.mean(r["segments"] for r in runs) if runs else None,
+                main_mean_2d_calls=st.mean(r["calls"] for r in runs) if runs else None,
+                dev_mean_main_chunks=st.mean(chunks) if chunks else None,
+                dev_main_fraction=sum(
+                    rank["restores"][0]["selected"][str(a)] * (b - a)
+                    for rank in sparse
+                    for a, b in rank["group_spans"]
+                )
+                / (case["history"] * sum(rank["layers"] for rank in sparse)),
             )
         )
     summary = dict(
@@ -86,6 +110,8 @@ def summarize(folder):
         indexer=plan["indexer"],
         revisions=plan["revisions"],
         baseline=plan["baseline"],
+        main_h2d=plan.get("main_h2d"),
+        chunk_size=plan.get("chunk_size"),
         planned=len(plan["cases"]),
         paired=len(rows),
         missing=missing,
