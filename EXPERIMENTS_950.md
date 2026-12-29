@@ -1,164 +1,121 @@
-# Ascend 950 本轮实验清单
+# Ascend 950 全量对照和夜间运行手册
 
-**本轮只需先复测 GLM-5.3 三条请求。** main 和 dev 都用逐层二维 SDMA 回载 BF16 Indexer K，按层记录和等待事件。dev 的稀疏主 KV 使用独立传输流，避免首组排在最后一层 Indexer K 后面。保留 page-first、FP8 主 KV 和 16384 行分块。旧版 dev 的整批结果可做历史对照，请用新目录重跑两组。
+今晚优先拿到 GLM-5.3 和 HY4 的配对 TTFT。共 346 个模型请求，每条 main 和 dev 各测 5 次，**全量共 3460 次计时**。两组串行使用同一组 8 张卡。上次 GLM 单模型全量约用 5 小时 32 分。本轮增加了分批重启开销，HY4 耗时还未知，一晚可能跑不完。每批都保存累计对照结果。
 
-## 更新与复测
+## 内网更新
 
-在实验仓库的 `main` 分支操作。激活原有的 950 Python、CANN 和 ATB 环境。把 `OLD` 换成上次**已解压**的双模型目录，卡号换成已分配的空闲设备。
+在已克隆的 [实验仓库](https://github.com/bryce-sjtu/sparse-prefix-kv-experiments) 根目录执行。激活之前成功运行 GLM 的 Python、CANN 和 ATB 环境。把 `OLD` 改为上次**已解压**的双模型包目录，内含 `SHA256SUMS`、两份源码归档和 `inputs/`。可以复用 `a01602c138`、`7a01a9cbb5`、`c5e29dfc67` 或 `3e0be669ec` 的归档与输入。
 
 ```bash
 git pull --ff-only origin main
 export PYTHON_BIN="$(command -v python3)"
-OLD=/path/to/prefix-kv-both-7a01a9cbb5
+OLD=/path/to/prefix-kv-both-a01602c138
 "$PYTHON_BIN" scripts/package.py --reuse-bundle "$OLD" --model both
 ```
 
-等到自测通过且打印 `Ready` 后进入新目录。可复用 `7a01a9cbb5`、`c5e29dfc67` 或 `3e0be669ec` 的归档和输入。更新器校验归档和提交号，只导出当前 Git 提交的脚本。已生成过相同版本时直接进入该目录。
+看到 `Ready` 后进入新目录。如果提示该版本已生成，可直接进入已有目录。新目录有独立的脚本和结果，保留旧目录供查询。没有旧包时按 [打包说明](README.md#1-开发机上检查和打包) 准备两份源码和两个模型的原始输入。
 
 ```bash
 cd "dist/prefix-kv-both-$(git rev-parse HEAD | cut -c1-10)"
-export ASCEND_RT_VISIBLE_DEVICES=0
-bash run.sh plan --target 950 --indexer bf16 --cases cd-311 --repeats 1
-bash run.sh bytes --target 950 --indexer bf16
+bash run.sh overnight950 --plan
 ```
 
-确认计划显示 `Indexer K H2D: per_layer_2d`。单卡检查使用合成页，先验证全量路径，再经 dev 的 L2 和逐层事件检查紧凑 Indexer K。看到 `PASS: BF16 per-layer Indexer K` 后，有八张卡时在同一目录运行以下命令。
+计划预览校验两个源码版本和 163 + 183 条输入，不访问设备。后续命令都在这个新版离线包根目录执行。只有这里的脚本包含本轮实验队列。
+
+## 今晚启动
+
+将两个权重目录换成内网实际路径，均应含有 `config.json`。卡号换成分配给自己的 8 个空闲逻辑 NPU。TP8 默认每个 rank 分配 16 GiB Host 池，合计 128 GiB，另需预留权重、通信和系统内存。沿用健康节点上的普通锁页内存和 SDMA，子进程固定 `SGLANG_HICACHE_HOST_MEM_BACKEND=none`。停用此前会映射 Host 的 ACL/AIV 包。
 
 ```bash
 export GLM53_MODEL=/path/to/glm53
+export HY4_MODEL=/path/to/hy4
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-OUT="results/950/glm-index-$(date +%Y%m%d-%H%M%S)"
-bash run.sh full --target 950 --model glm53 --indexer bf16 --chunk-size 16384 \
-  --cases cd-311,cd-85,lb-66ebd3ba5a08c7b9b35e0446 --repeats 5 --out "$OUT"
-cat "$OUT/glm53/summary.json"
-cat "$OUT/glm53/paired.csv"
+umask 077
+mkdir -p results/950
+nohup bash run.sh overnight950 >>results/950/night.log 2>&1 </dev/null &
+tail -f results/950/night.log
 ```
 
-保留自动生成的 `$OUT-report.tar.gz`。检查 `complete=true`、`paired=3`、每条 `first_token_agree=5`。单段、78 个物理 Indexer K 层时，`main_mean_2d_calls` 应为 156，`dev_index_mean_2d_calls` 应为 78。运行器也验证紧凑层映射、每层等待与稀疏主 KV 路径。复用 Top-K 不会跳过已分配的 Indexer K 副本。
+看到开始加载模型后可按 Ctrl+C 退出 `tail`。默认串行跑到队列结束。若作业有时间限制，在 `overnight950` 后加 `--hours 8` 等本次可用时长，给引擎关闭和报告写入留出余量。时限在请求和阶段之间检查，无法中断正在启动的引擎或卡住的算子。共享节点仍按实际分配时段使用。
 
-比较 `main_submit_ms_slowest_rank` 和 `dev_index_submit_ms_slowest_rank` 时，前者包含主 KV 与 Indexer K，后者只含 Indexer K。两者都统计 Host 提交函数耗时。CPU 仍需提交所有层才能启动当前 Forward，设备上的重叠时长需看时间线。
+| 可选参数 | 用途 |
+|---|---|
+| `--full-only` | 只跑单卡检查和全量对照，跳过顺序、分块和微基准 |
+| `--model glm53` 或 `--model hy4` | 只准备了一个模型的权重时使用 |
+| `--out results/950/another-night` | 新配置独立存放。查看进度和续跑时也要指定此目录 |
+
+## 实际执行顺序
+
+每批先跑 main，再跑 dev，反序实验例外。每批每组启动一次引擎，批内复用权重。两模型的前三条先配对，直接计入各自全量，不重复测。每个请求先构建历史前缀，再从 HBM 驱逐，保留 Host 副本。回放 1 次不计时，随后计时 5 次，每次只生成一个 token。程序逐次检查完整 Host 命中、HBM 零命中、逐层传输与等待、dev 稀疏选行和无全量回退。
+
+| 顺序 | 实验 | 范围和目的 |
+|---|---|---|
+| 1 | 单卡 BF16 字节检查 | 第一张卡，检查主 KV 和 Indexer K 全量路径、独立 Indexer K 逐层回载及未选组件 |
+| 2 | GLM-5.3 前 3 条 | `cd-311`、`cd-85`、`lb-66ebd3ba5a08c7b9b35e0446`，复核此前三个选行比例不同的样本 |
+| 3 | HY4 单卡 MoE 和前 3 条 | 两组专家激活检查，再跑 `cd-311`、`cd-341` 和上面同名的 LongBench 样本。HY4 清单中没有 `cd-85` |
+| 4 | GLM-5.3 余下 4 批，每批 40 条 | 最终 163 条，含 InfiniteBench Code.Debug 96 条、LongBench v2 67 条 |
+| 5 | HY4 余下 4 批，每批 45 条 | 最终 183 条，含 Code.Debug 117 条、LongBench v2 66 条 |
+| 6 | 反序对照 | 每模型前三条，改为 dev 先跑，main 后跑，观察运行顺序影响 |
+| 7 | 主 KV 分块对照 | 每模型前三条，依次测试 8192 和 4096 行。与全量中的 16384 行同名样本比较，检查分块次数和 TTFT |
+| 8 | 传输微基准 | 依次跑 1、2、4、8 个独立进程，各 5 轮，区分 Host 提交与含同步耗时 |
+
+全量和补充实验分别落盘。两组同为 TP8、FP8 主 KV、BF16 Indexer K、`page_first_kv_split`，每页 128 个 token。main 逐层用二维 SDMA 回载主 KV 和 Indexer K。dev 用同样的方式逐层回载 Indexer K，主 KV 在独立流上按 Top-K 选行、整组提交、逐层等待。16384 是 dev 每块最多搬的主 KV 行数，模型的 chunked prefill 仍为 2048。历史版本 dev 整批回载 Indexer K 的数据单独保留。
+
+## 明早看结果
+
+重新登录后进入**同一新版包**，查看进度无需权重或空闲卡。
+
+```bash
+bash run.sh overnight950 --status
+tail -n 40 results/950/night.log
+OUT=results/950/night
+cat "$OUT/glm53-full/glm53/summary.json"
+cat "$OUT/hy4-full/hy4/summary.json"
+```
+
+`--status` 读取两侧已落盘的记录数、实时配对数，以及最近一次批次汇总的样本数、加速比和首 token 一致率。运行中的批次还会增加配对数。每批结束、正常暂停或受控退出时刷新当前累计报告，未开始的阶段没有汇总文件。意外断电后 `status.json` 可能仍显示 `running`，请结合日志时间和实际进程判断。
+
+| 先看什么 | 如何判断 |
+|---|---|
+| `status.json` | `complete` 为计划完成，`paused` 为暂停，`partial` 表示跳过了失败的模型，`stopped` 表示故障停机。失败信息见 `failures` 或 `error` |
+| 两份 `summary.json` | 全量要求 `complete=true`，`paired` 分别为 163 和 183。未满时只能报告已配对的子集。按 `groups.all/cd/lb` 看加速比中位数、P10、P90、dev 胜出数和首 token 一致率 |
+| 同目录的 `paired.csv` | 逐条对比 `main_ms`、`dev_ms`、`speedup`、`dev_main_fraction` 和 `dev_mean_main_chunks`。先看每条 5 次的 TTFT 中位数之比，再跨请求取中位数 |
+| 首 token 差异 | `first_token_agree` 小于 5 时查 `main_tokens/dev_tokens` 和 `main_unique/dev_unique`。差异会记录并提示，保留样本继续测。首 token 一致仅验证首步输出 |
+| 传输证据 | `index_h2d=per_layer_2d`。单段且 78 个物理 Indexer K 层时，`main_mean_2d_calls=156`，`dev_index_mean_2d_calls=78`。分段和层数变化都会影响调用数 |
+
+`main_submit_ms_slowest_rank` 含主 KV 和 Indexer K，`dev_index_submit_ms_slowest_rank` 只含 Indexer K。二者都是 Host 调用耗时，可能包含排队等待。CPU 仍需提交完所有层的 Indexer K 才能启动当前 forward。要判断第 1 层 attention 和后续层传输是否同时执行，需要设备时间线。这里的 TTFT 只覆盖生成第一个 token。
+
+优先保留 `$OUT/glm53-full-report.tar.gz`、`$OUT/hy4-full-report.tar.gz`。补充实验的报告名带 `reverse`、`chunk8192`、`chunk4096`。单卡检查在 `$OUT/bytes/` 和 `$OUT/hy4-moe/`，微基准在 `$OUT/quick-*/<编号>/`。这些报告和日志可能包含内网路径，请在授权环境内保存。
+
+## 暂停、恢复和失败处理
+
+- 主动暂停可执行 `touch results/950/night/STOP`。等状态变成 `paused` 后，续跑前执行 `rm results/950/night/STOP`。时间到自动暂停时无需删除文件。
+- 恢复相同环境、设备号和启动参数，再执行原来的 `nohup` 命令。可调整本次 `--hours`。单卡检查会重跑，已完成的请求按模型和分组跳过，未完成 5 轮的请求从头测。同目录只允许一个夜跑进程。更换版本、权重、设备、模型选择或实验配置时使用新目录。
+- 单卡字节检查失败、卡忙或状态不明、异常信号、未知错误会停止队列。模型运行时识别到导入、缺少方法或调用签名等 Python 兼容错误时，会保留日志并跳过该模型剩余任务。遇到设备复位、失联或内核异常时，联系管理员检查节点后再恢复。脚本不会抢占设备、重置卡或清理其他进程。
+- 查看故障时先找 `night.log` 给出的 `engine.log`，同时保留同目录的 `plan.json`、`exit_code` 和 `compat.diff`。硬中断后，确认任务已退出，可用 `bash run.sh report --out results/950/night/glm53-full` 从已完成记录重建报告。HY4 换成 `hy4-full`。
 
 ## HY4 修复验证
 
-以下为可选的 HY4 检查。在上面的新版目录中执行。
+夜跑已包含这项检查。单独排查时，在空闲的分配卡上执行。
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0
 bash run.sh hy4-moe --target 950
 ```
 
-单卡测试依次检查 main 和 dev。它用两个合成的 MXFP4 专家执行真实的 W13 和 W2 分组矩阵乘。中间激活覆盖 gate 上界、up 正负边界。参考路径将同一 W13 输出传回 CPU 独立计算限幅激活，再交给同一 NPU W2 量化和投影。需要看到 `PASS main` 和 `PASS dev`。失败时保留 `results/950/hy4-moe/<分组-编号>/` 下的日志和 `compat.diff`。这一步不使用模型权重，也没有验证路由、权重加载或 attention。
+两组合成 W4A4 MXFP4 专家都应打印 `PASS`。用相同 W13 输出在 CPU 上独立计算带限幅的激活，再交给同一 W2 量化和投影进行比较。模型配置保留 `swiglu_limit=10`。仍需通过真实权重验证 RMSNorm、路由、sink 和 attention。需要单条排错时恢复 8 卡和 `HY4_MODEL`，执行 `bash run.sh smoke --target 950 --model hy4 --indexer bf16`。
 
-有八张卡时在**新目录**只重试 HY4 的 cd-311。不要从旧包运行 `run.sh`，它没有新的 MoE 适配。
+## 单独跑传输微基准
 
-```bash
-export HY4_MODEL=/path/to/hy4
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-RUN="results/950/hy4-retry-$(date +%Y%m%d-%H%M%S)"
-bash run.sh smoke --target 950 --indexer bf16 --model hy4 --out "$RUN"
-cat "$RUN/hy4/summary.json"
-cat "$RUN/hy4/paired.csv"
-```
-
-核对 `complete=true`、`paired=1` 和 `first_token_agree=1`，并保留自动生成的 `$RUN-report.tar.gz`。如果权重加载、门控、sink 或 attention 后续报错，保留 `$RUN/hy4/jobs/*/engine.log`。
-
-## 本轮其他实验
-
-| 手头资源 | 先做什么 | 重点看什么 |
-|---|---|---|
-| 没有空闲卡 | 更新仓库，运行 `--plan` | 固定提交能否导出 |
-| 1 卡 | 字节校验，再跑一次微基准 | 乱序页、事件、未选行、写回与补齐 |
-| 2 或 4 卡 | 同步起跑的多进程微基准 | 全量路径变化、分块大小、并发争用 |
-| 8 卡 | GLM-5.3 和 HY4 各一个 cd-311，再跑三条 GLM | 加载、首 token、TTFT 和逐层等待 |
-
-## 1. 内网更新与准备
-
-以下命令使用 Bash。首次使用先克隆公开仓库。已经克隆的用户直接进入实验仓库的 `main` 分支。
-
-```bash
-git clone --depth 1 https://github.com/bryce-sjtu/sparse-prefix-kv-experiments.git
-cd sparse-prefix-kv-experiments
-```
-
-激活上次成功运行 GLM-5.3 的 Python 环境。已有 CANN 和 ATB 环境时可跳过 source。示例设备号都要换成**分配给你的空闲卡**。
-
-```bash
-git pull --ff-only origin main
-export PYTHON_BIN="$(command -v python3)"
-source configs/ascend_950/env.sh
-bash run.sh selftest
-export ASCEND_RT_VISIBLE_DEVICES=0
-SRC=(--fetch-dev)  # 已有上次离线包时，可换成下文的 --bundle
-bash run.sh quick950 "${SRC[@]}" --plan
-```
-
-`--plan` 只校验源码和参数，不访问 NPU。看到 `Source verified` 即可。快速测试无需模型权重、原始输入或完整 main 源码。脚本从 [revisions.json](revisions.json) 读取 dev 提交，使用临时目录导出，不切换本地工作分支。
-
-在 Bash 中从以下三种来源选一项设置 `SRC`，后续命令复用同一个数组。更换终端后要重新设置。
-
-- `SRC=(--fetch-dev)` 从公开 fork 下载一次固定提交，缓存在 `archives/quick950.git`。已缓存时不联网。
-- `SRC=(--bundle /path/to/prefix-kv-both-7a01a9cbb5)` 复用上次解压目录。校验其中的 `dev.tar.gz` 和 `SHA256SUMS`，运行当前仓库里的测试脚本。GitHub 下载慢时优先用这个。
-- `SRC=(--sglang /path/to/sglang-dev)` 使用包含固定提交的本地 Git 仓库。未提交的改动不参与测试。
-
-启动前会用 npu-smi 检查所选设备，发现占用或状态不明即停止。使用普通 pinned Host 内存和 `SGLANG_HICACHE_HOST_MEM_BACKEND=none`，勿切换到映射 Host 的 ACL/AIV 路径。遇到设备复位、失联或内核异常时停止运行并联系管理员。
-
-## 2. 白天跑 1 至 4 卡
-
-先用一张卡检查字节。通过后再测性能。所有 `--bench` 命令都会先重复字节检查。
-
-```bash
-export ASCEND_RT_VISIBLE_DEVICES=0
-bash run.sh quick950 "${SRC[@]}"
-bash run.sh quick950 "${SRC[@]}" --bench --repeats 5
-```
-
-有四张卡时使用下面的命令。只有两张时把列表缩成两个编号。各进程只看自己的卡，每轮计时前通过 CPU 屏障对齐，没有 HCCL 通信。这项测试模拟多卡同时读 Host 时的争用，不执行 TP4 模型推理。
+资源有限时，可以单独使用 1、2、4 或 8 张已分配卡。无需权重。离线包会读取固定的 dev 归档。在实验仓库根目录直接执行时，另加 `--bundle "$OLD"`，或用 `--fetch-dev` 获取固定 dev 提交。
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-bash run.sh quick950 "${SRC[@]}" --bench --repeats 5
+bash run.sh quick950 --bench --repeats 5
 ```
 
-输出目录为 `results/950/quick/<运行编号>/`。保留 `plan.json`、`device-*.json`、`summary.json` 和终端错误信息。只有全部进程成功才写出 `checks=passed`。仅做字节校验时耗时表为空是正常现象。微基准使用 4 层、791 页、每页 128 个 token，合成数据覆盖与 GLM cd-311 相同的历史长度。行数取历史统计，行位置为固定种子的随机样本。
+每进程一张卡，CPU 屏障同步起跑，无 TP 通信。4 层、791 页，每页 128 个 token。合成选行量为 6459 和 13224，位置由固定随机种子生成。独立运行输出到 `results/950/quick/<编号>/`。只有全部进程通过校验才写 `summary.json`。
 
-| `summary.json` 中的 `median_slowest_ms` | 如何判断 |
-|---|---|
-| `full.legacy` 和 `full.paired_runs` | 同时搬主 KV 与 Indexer K。比较旧逐页提交和新连续页段二维 SDMA，越小越好 |
-| `index.paired_runs` | 只用逐层二维 SDMA 搬 Indexer K，检查主 KV 保持全零。计时包含设备同步 |
-| `sparse.rows6459.chunk*` | 中位选行量。比较 4096、8192、16384 三档 |
-| `sparse.rows13224.chunk*` | P95 选行量。检查分块收益是否稳定 |
-
-每轮先取最慢卡，再取各轮中位数，单位 ms。优先选两档选行量都稳定的分块值。接近时先保留 16384 并用八卡复核。稀疏计时只含主 KV staging，不含 Indexer K、生成 Top-K、Mask 回传或模型计算。不要用 full 除以 sparse 报 TTFT 加速比。快速测试也不能验证真实 Attention 的重叠时长。
-
-## 3. 晚上跑 TP8
-
-进入上方升级后的目录，或按 [打包说明](README.md#1-开发机上检查和打包) 生成带两组模型输入的新版离线包。**不要用更早的 ACL 映射 Host 对照包**，这类包会覆盖外部后端设置。下面命令在**新版离线包根目录**执行，沿用已设置的 Python 和 CANN 环境。已经完成的 smoke 可以跳过。
-
-```bash
-export GLM53_MODEL=/path/to/glm53
-export HY4_MODEL=/path/to/hy4
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-RUN="results/950/check-$(date +%Y%m%d-%H%M%S)"
-CHUNK=16384
-bash run.sh verify
-bash run.sh imports --target 950 --indexer bf16 --model both --out "$RUN/imports"
-bash run.sh smoke --target 950 --indexer bf16 --model glm53 --chunk-size "$CHUNK" --out "$RUN/smoke"
-bash run.sh smoke --target 950 --indexer bf16 --model hy4 --chunk-size "$CHUNK" --out "$RUN/smoke"
-```
-
-逐项确认两侧都启动成功、`summary.json` 中 `complete` 为真、`paired` 为 1，且 `paired.csv` 两侧首 token 一致。HY4 要实际跑到生成阶段，检查 RMSNorm 构造、sink 和输出门控。失败时保留出错模型的 `jobs/*/engine.log`、`compat.diff`、`plan.json`。单个首 token 一致只支持基础正确性判断。
-
-GLM smoke 通过后跑三条请求，覆盖典型、低、高选行量。沿用同一终端的 RUN 和 CHUNK。改分块时换一个输出目录。
-
-```bash
-bash run.sh full --target 950 --model glm53 --indexer bf16 --chunk-size "$CHUNK" \
-  --cases cd-311,cd-85,lb-66ebd3ba5a08c7b9b35e0446 --repeats 5 --out "$RUN/glm-$CHUNK"
-bash run.sh report --out "$RUN/smoke"
-bash run.sh report --out "$RUN/glm-$CHUNK"
-```
-
-重点核对 `main_submit_ms_slowest_rank`、`main_mean_segments`、`main_mean_2d_calls`、`dev_mean_main_chunks`、`dev_main_fraction` 和配对 TTFT。提交时间反映 Host 开销，逐层事件反映依赖顺序。要量化计算和传输同时执行了多久，仍需单独采集设备时间线。
-
-## 4. 带回哪些结果
-
-白天保留对应的单卡和多卡运行目录。夜间保留 `$RUN` 下的两个报告压缩包和失败日志。报告可能包含内网路径，留在授权环境内，不要提交到公开仓库。确认三条 GLM 和 HY4 smoke 的结果之后再决定是否扩到 163 条 GLM 和 183 条 HY4。
+- `median_slowest_submit_ms` 统计从开始调用到 Host 函数返回，包含准备、排队和函数内部的等待。`median_slowest_ms` 统计到设备同步返回。两项分别按每轮最慢进程取中位数，原始配对值见 `device-*.json` 中的 `submit_ms` 和 `ms`。
+- 对比 `full.legacy`、`full.paired_runs` 和 `index.paired_runs`。后两者的二维行数分别是 6328 和 3164。将对应提交毫秒数乘 1000 再除以行数，对照不同进程数下的每行微秒数，检查并发争用假设。
+- `sparse.rows*.chunk*` 单测主 KV staging，覆盖 4096、8192、16384 三档。这里没有模型 forward、Indexer 计算和 Top-K 回传，不能由此推算端到端 TTFT 加速比。

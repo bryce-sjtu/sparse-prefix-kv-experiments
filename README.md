@@ -1,6 +1,15 @@
 # SGLang 稀疏前缀 KV 回载实验
 
-**本轮按 [950 实验清单](EXPERIMENTS_950.md) 更新旧包，先做单卡校验，再跑 GLM 三条请求。** 950 BF16 对照的两组现在都用逐层 SDMA 回载 Indexer K。HY4 的 [W4A4 专家检查](EXPERIMENTS_950.md#hy4-修复验证) 可单独运行。
+**今晚在 950 上跑全量，按 [内网更新和夜间启动说明](EXPERIMENTS_950.md) 复用旧包。** 在新包内用 `bash run.sh overnight950` 串行运行 GLM-5.3 的 163 条和 HY4 的 183 条请求，每组每条计时 5 次。两组均逐层 SDMA 回载 BF16 Indexer K，主 KV 保持 FP8。
+
+| 优先级 | 任务 | 输出 |
+|---|---|---|
+| 1 | 单卡字节检查、GLM 前 3 条、[HY4 W4A4 检查](EXPERIMENTS_950.md#hy4-修复验证)、HY4 前 3 条 | 首批配对、启动错误和校验日志 |
+| 2 | 先跑完 GLM，再跑完 HY4，首批各 3 条计入全量 | 每批更新累计 TTFT、首 token 一致率、选行量和提交耗时 |
+| 3 | 两个模型的代表请求分别交换执行顺序、测试 8192 和 4096 行分块 | 各自独立的配对报告 |
+| 4 | 1、2、4、8 个进程的传输微基准 | Host 提交和含设备同步的耗时 |
+
+明早在同一离线包目录运行 `bash run.sh overnight950 --status`。默认目录是 `results/950/night`，使用相同环境和启动命令可续跑。旧版 GLM 全量曾用约 5 小时 32 分，两个模型合计可能超过一晚。可设置 `--hours`，脚本会在请求之间检查时限。下面的单项命令供单独排查使用。
 
 只比较两个支持层间计算与传输重叠的方案，分别是 **main 逐层全量 SDMA** 和 **dev 按 Top-K 稀疏回载**。`smoke` 和 `full` 都只启动这两组，不运行旧的全层 H2D 基线。[revisions.json](revisions.json) 固定 [官方 SGLang](https://github.com/sgl-project/sglang) 的 main 和 [开发分支](https://github.com/bryce-sjtu/sglang/tree/dev) 的两个提交。每次运行在临时源码副本里应用兼容改动，并保存 `compat.diff`。
 

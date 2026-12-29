@@ -16,7 +16,7 @@ from unittest.mock import patch
 import numpy as np
 
 from analysis.summarize import slowest_submit_ms, summarize
-from benchmarks import ab, quick950, worker
+from benchmarks import ab, overnight, quick950, worker
 from benchmarks.compat import adapt
 from benchmarks.layer_sdma import layer_indices, page_runs, transfer_layer
 
@@ -54,22 +54,79 @@ def example(arm, h):
 
 
 class HarnessTest(unittest.TestCase):
+    def test_overnight_pairing(self):
+        def manifest(model, args):
+            count = ab.MODELS[model][1]
+            ids = [f"case-{i}" for i in range(count - 3)] + overnight.PILOTS[model]
+            return dict(
+                model=model,
+                cases=[dict(case=k) for k in ids],
+                order=args.order,
+                chunk_size=args.chunk_size,
+            )
+
+        with patch.object(ab, "manifest", side_effect=manifest):
+            specs = overnight.build_plan(list(ab.MODELS), True, False)
+        batches = list(overnight.batches(specs))
+        self.assertEqual([name for name, _, _ in batches[:2]], ["glm53-full", "hy4-full"])
+        for model, (_, count) in ab.MODELS.items():
+            name = model + "-full"
+            cases = specs[name]["cases"]
+            replayed = [
+                c["case"]
+                for stage, start, end in batches
+                if stage == name
+                for c in cases[start:end]
+            ]
+            self.assertEqual((len(replayed), len(set(replayed))), (count, count))
+            self.assertEqual(replayed[:3], overnight.PILOTS[model])
+            self.assertEqual(specs[model + "-reverse"]["cases"], cases[:3])
+            self.assertEqual(specs[model + "-reverse"]["order"], "dev,main")
+
+    def test_overnight_failure_isolation(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(ab, "idle"),
+            patch.object(overnight, "device_check"),
+            patch.object(overnight, "run_batch") as run,
+            patch("builtins.print"),
+        ):
+            out = Path(tmp)
+            log = out / "engine.log"
+            log.write_text("NotImplementedError: unsupported activation")
+            specs = {m + "-full": dict(model=m, cases=list(range(7))) for m in ab.MODELS}
+            run.side_effect = [None, ab.WorkerFailed(1, log), None, None, None, None]
+            with self.assertRaises(SystemExit):
+                overnight.run_queue(out, specs, {})
+            state = json.loads((out / "status.json").read_text())
+            self.assertEqual(state["state"], "partial")
+            self.assertEqual(list(state["failures"]), ["hy4"])
+            self.assertEqual(run.call_args.args[1]["model"], "glm53")
+            log.write_text("NPU error\nTypeError: failed cleanup")
+            run.reset_mock()
+            run.side_effect = ab.WorkerFailed(1, log)
+            with self.assertRaises(ab.WorkerFailed):
+                overnight.run_queue(out, specs, {})
+            run.assert_called_once()
+            self.assertEqual(json.loads((out / "status.json").read_text())["state"], "stopped")
+
     def test_quick950_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             for card in range(4):
                 worker.write(
                     out / f"device-{card}.json",
-                    {"ms": {"copy": [card + 1, 7 - card, 9]}},
+                    {"ms": {"copy": [card + 1, 7 - card, 9]}, "submit_ms": {"copy": [1, card, 2]}},
                 )
             self.assertEqual(quick950.summarize(out, range(4)), {"copy": 7})
+            self.assertEqual(quick950.summarize(out, range(4), "submit_ms"), {"copy": 2})
 
     def test_quick950_plan(self):
         with (
             patch("sys.argv", ["quick950", "--plan", "--bench"]),
             patch.object(quick950, "prepare_source") as prepare,
             patch.object(ab, "idle") as idle,
-            patch.dict(os.environ, ASCEND_RT_VISIBLE_DEVICES="0,2,4,6"),
+            patch.dict(os.environ, ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"),
             patch("os.umask"),
             patch("builtins.print"),
         ):
@@ -77,7 +134,7 @@ class HarnessTest(unittest.TestCase):
             prepare.assert_called_once()
             idle.assert_not_called()
             with patch("argparse.ArgumentParser.error", side_effect=SystemExit):
-                for bad in ("", "2,2", "1,2,3", "0,1,2,3,4,5,6,7"):
+                for bad in ("", "2,2", "1,2,3", "0,1,2,3,4,5,6,6"):
                     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = bad
                     with self.assertRaises(SystemExit):
                         quick950.main()
@@ -244,6 +301,9 @@ class HarnessTest(unittest.TestCase):
                     job.mkdir(parents=True)
                     p = dict(plan, arm=arm, revision=ab.REVS[arm])
                     with patch.object(worker, "control", return_value=example(arm, h)) as control:
+                        worker.run(None, job, dict(p, stop_at=1))
+                        worker.run(None, job, dict(p, stop_file=str(base / "manifest.json")))
+                        control.assert_not_called()
                         worker.run(SimpleNamespace(generate=generate), job, p)
                         self.assertEqual(control.call_count, 5)
                         worker.run(None, job, p)

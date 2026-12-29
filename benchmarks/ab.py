@@ -261,6 +261,13 @@ def manifest(model, args):
     )
 
 
+class WorkerFailed(SystemExit):
+    def __init__(self, status, log):
+        self.status = status
+        self.log = log
+        super().__init__(f"Worker exited with {status}. See {log}")
+
+
 def launch(folder, spec, arm):
     if spec["mode"] != "imports" and all(
         (folder / "records" / arm / (case["case"] + ".json")).exists() for case in spec["cases"]
@@ -301,7 +308,7 @@ def launch(folder, spec, arm):
         (job / "exit_code").write_text(str(status) + "\n")
         if status:
             subprocess.run(["tail", "-n", "42", str(job / "engine.log")], check=False)
-            raise SystemExit(f"Worker exited with {status}. See {job}")
+            raise WorkerFailed(status, job / "engine.log")
         print("Finished", job, flush=True)
         time.sleep(5)
 
@@ -341,7 +348,8 @@ def run_single_device(args, arm):
             )
         (job / "exit_code").write_text(str(run.returncode) + "\n")
         subprocess.run(["tail", "-n", "30", str(log_path)], check=False)
-        run.check_returncode()
+        if run.returncode:
+            raise WorkerFailed(run.returncode, log_path)
 
 
 def report(folder):

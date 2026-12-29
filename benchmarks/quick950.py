@@ -37,7 +37,7 @@ def measure(torch, rank, barrier, repeats):
     total = PAGES * PS
     tokens = torch.arange(total)
     selected = torch.randperm(total, generator=generator)
-    results = {}
+    results, submissions = {}, {}
 
     def slab(dtype, cols):
         host = torch.empty((PAGES, LAYERS, PS, 1, cols), pin_memory=True, dtype=dtype)
@@ -108,14 +108,17 @@ def measure(torch, rank, barrier, repeats):
         check(h, d, tokens[:0] if index_only else rows)
         if rows is None:
             check(hi, di, None)
-        times = []
+        times, submit = [], []
         for _ in range(repeats):
             barrier.wait()
             start = time.perf_counter_ns()
             fn()
+            submitted = time.perf_counter_ns()
             torch.npu.synchronize()
             times.append((time.perf_counter_ns() - start) / 1e6)
+            submit.append((submitted - start) / 1e6)
         results[name] = times
+        submissions[name] = submit
 
     sample("full.legacy", lambda: full(True))
     sample("full.paired_runs", lambda: full(False))
@@ -134,7 +137,7 @@ def measure(torch, rank, barrier, repeats):
                 sample(f"sparse.rows{count}.chunk{cap}", sparse, rows)
             finally:
                 stage.close()
-    return results
+    return results, submissions
 
 
 def worker(rank, card, root, source, out, barrier, repeats):
@@ -156,16 +159,18 @@ def worker(rank, card, root, source, out, barrier, repeats):
 
         torch.set_num_threads(1)
         barrier.wait()
-        timings = measure(torch, rank, barrier, repeats) if repeats else {}
-        record = dict(card=card, checks="passed", ms=timings, versions=ab.versions())
-        (out / f"device-{card}.json").write_text(json.dumps(record, indent=2))
+        timings, submit = measure(torch, rank, barrier, repeats) if repeats else ({}, {})
+        record = dict(
+            card=card, checks="passed", ms=timings, submit_ms=submit, versions=ab.versions()
+        )
+        ab.write(out / f"device-{card}.json", record)
     except BaseException:
         barrier.abort()
         raise
 
 
-def summarize(out, cards):
-    runs = [json.loads((out / f"device-{c}.json").read_text())["ms"] for c in cards]
+def summarize(out, cards, field="ms"):
+    runs = [json.loads((out / f"device-{c}.json").read_text())[field] for c in cards]
     return {
         key: round(median(max(row) for row in zip(*(r[key] for r in runs), strict=True)), 3)
         for key in runs[0]
@@ -239,7 +244,7 @@ def prepare_source(args, tmp):
     return source
 
 
-def main():
+def main(argv=None, output_dir=None):
     parser = argparse.ArgumentParser(description=__doc__)
     origin = parser.add_mutually_exclusive_group()
     origin.add_argument("--bundle", type=Path, help="Existing extracted offline bundle")
@@ -252,7 +257,7 @@ def main():
     )
     parser.add_argument("--bench", action="store_true", help="Also time four-layer transfers")
     parser.add_argument("--repeats", type=int, default=5)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     root = ab.ROOT
     version = root / "harness-revision.txt"
     revision = (
@@ -264,11 +269,11 @@ def main():
     )
     cards = os.getenv("ASCEND_RT_VISIBLE_DEVICES", "").split(",")
     if (
-        len(cards) not in (1, 2, 4)
+        len(cards) not in (1, 2, 4, 8)
         or any(not re.fullmatch("[0-9]+", c) for c in cards)
         or len(set(map(int, cards))) != len(cards)
     ):
-        parser.error("Explicitly assign 1, 2 or 4 distinct 950 devices")
+        parser.error("Explicitly assign 1, 2, 4 or 8 distinct 950 devices")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     repeats = args.repeats if args.bench else 0
@@ -293,7 +298,7 @@ def main():
         if args.plan:
             print("Source verified. No NPU accessed.")
             return
-        out = root / "results/950/quick" / uuid.uuid4().hex[:10]
+        out = (output_dir or root / "results/950/quick") / uuid.uuid4().hex[:10]
         out.mkdir(parents=True)
         print("Output", out, flush=True)
         (out / "plan.json").write_text(json.dumps(spec, indent=2))
@@ -317,8 +322,13 @@ def main():
                 if p.is_alive():
                     p.terminate()
                 p.join(timeout=10)
-    report = dict(spec, checks="passed", median_slowest_ms=summarize(out, cards))
-    (out / "summary.json").write_text(json.dumps(report, indent=2))
+    report = dict(
+        spec,
+        checks="passed",
+        median_slowest_ms=summarize(out, cards),
+        median_slowest_submit_ms=summarize(out, cards, "submit_ms"),
+    )
+    ab.write(out / "summary.json", report)
     print("PASS. Separate full-copy and sparse-staging timings, not TTFT.")
     print(json.dumps(report["median_slowest_ms"], indent=2))
 

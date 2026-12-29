@@ -401,6 +401,12 @@ def check_path(arm, case, cache, ranks, plan, total):
                 raise RuntimeError(f"Unexpected selected rows, submissions or waits: {r}")
 
 
+def pause_requested(plan):
+    return (plan.get("stop_at") is not None and time.time() >= plan["stop_at"]) or (
+        "stop_file" in plan and Path(plan["stop_file"]).exists()
+    )
+
+
 def run(engine, job, plan):
     import hashlib
 
@@ -415,6 +421,9 @@ def run(engine, job, plan):
         dest.parent.mkdir(exist_ok=True, parents=True)
         if dest.exists():
             continue
+        if pause_requested(plan):
+            print("Pausing before", cid, flush=True)
+            return
         arr = np.load(
             Path(__file__).resolve().parents[1] / "inputs" / plan["model"] / (cid + ".npy"),
             allow_pickle=False,

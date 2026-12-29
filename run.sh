@@ -8,6 +8,10 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export INF_NAN_MODE_FORCE_DISABLE=1 SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0 ASCEND_USE_FIA=1
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 cd "$here"
+if [[ "${1:-}" == overnight950 ]]; then
+    shift
+    exec "${PYTHON_BIN:-python3}" -m benchmarks.overnight "$@"
+fi
 if [[ "${1:-}" == quick950 ]]; then
     shift
     exec "${PYTHON_BIN:-python3}" -m benchmarks.quick950 "$@"
