@@ -1,5 +1,7 @@
 # SGLang 稀疏前缀 KV 回载实验
 
+**本轮从 [950 实验清单](EXPERIMENTS_950.md) 开始。** 在实验仓库直接运行 `bash run.sh quick950`，支持 1、2、4 张卡，无需权重。拿到 8 张卡后再用离线包跑 GLM-5.3 和 HY4。
+
 只比较两个支持层间计算与传输重叠的方案，分别是 **main 逐层全量 SDMA** 和 **dev 按 Top-K 稀疏回载**。`smoke` 和 `full` 都只启动这两组，不运行旧的全层 H2D 基线。[revisions.json](revisions.json) 固定 [官方 SGLang](https://github.com/sgl-project/sglang) 的 main 和 [开发分支](https://github.com/bryce-sjtu/sglang/tree/dev) 的两个提交。每次运行在临时源码副本里应用兼容改动，并保存 `compat.diff`。
 
 > **请重新打包，停用旧的 ACL 对照包。** 旧包会自行设置子进程的 Host 后端，仅在终端导出 `none` 无法修正旧包。曾出现整机失联的节点需由运维确认健康后再使用。切换传输路径尚未经过本版实卡验证，原故障的根因仍待确认。

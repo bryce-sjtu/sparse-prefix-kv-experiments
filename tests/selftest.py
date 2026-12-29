@@ -16,7 +16,7 @@ from unittest.mock import patch
 import numpy as np
 
 from analysis.summarize import summarize
-from benchmarks import ab, worker
+from benchmarks import ab, quick950, worker
 from benchmarks.compat import adapt
 from benchmarks.layer_sdma import layer_indices, page_runs, transfer_layer
 
@@ -54,6 +54,34 @@ def example(arm, h):
 
 
 class HarnessTest(unittest.TestCase):
+    def test_quick950_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for card in range(4):
+                worker.write(
+                    out / f"device-{card}.json",
+                    {"ms": {"copy": [card + 1, 7 - card, 9]}},
+                )
+            self.assertEqual(quick950.summarize(out, range(4)), {"copy": 7})
+
+    def test_quick950_plan(self):
+        with (
+            patch("sys.argv", ["quick950", "--plan", "--bench"]),
+            patch.object(quick950, "prepare_source") as prepare,
+            patch.object(ab, "idle") as idle,
+            patch.dict(os.environ, ASCEND_RT_VISIBLE_DEVICES="0,2,4,6"),
+            patch("os.umask"),
+            patch("builtins.print"),
+        ):
+            quick950.main()
+            prepare.assert_called_once()
+            idle.assert_not_called()
+            with patch("argparse.ArgumentParser.error", side_effect=SystemExit):
+                for bad in ("", "2,2", "1,2,3", "0,1,2,3,4,5,6,7"):
+                    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = bad
+                    with self.assertRaises(SystemExit):
+                        quick950.main()
+
     def test_paired_page_runs(self):
         def idx(values):
             return SimpleNamespace(numpy=lambda: np.array(values))
@@ -406,6 +434,10 @@ class HarnessTest(unittest.TestCase):
         (ab.ROOT / "dev.tar.gz").is_file(), "source archives are in the offline bundle"
     )
     def test_adapters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(bundle=ab.ROOT, sglang=None, fetch_dev=False)
+            source = quick950.prepare_source(args, Path(tmp))
+            self.assertTrue((source / "python/sglang/__init__.py").is_file())
         for arm in ab.REVS:
             for model, indexer in (("glm53", "native"), ("glm53", "bf16"), ("hy4", "bf16")):
                 with (

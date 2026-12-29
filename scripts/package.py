@@ -69,6 +69,7 @@ def build(args):
             str(Path(tmp) / "scripts.tar"),
             rev,
             "README.md",
+            "EXPERIMENTS_950.md",
             "benchmarks",
             "analysis",
             "scripts",
