@@ -46,12 +46,19 @@ def build(args):
     if git(ROOT, "status", "--porcelain", "--untracked-files=no"):
         raise SystemExit("Commit tracked harness changes before packaging.")
     rev = git(ROOT, "rev-parse", "HEAD")
-    source = args.sglang.resolve()
+    previous = args.reuse_bundle.resolve() if args.reuse_bundle else None
+    if previous:
+        if args.inputs:
+            raise SystemExit("--reuse-bundle already supplies the inputs")
+        checksums = set((previous / "SHA256SUMS").read_text().splitlines())
+    inputs = previous / "inputs" if previous else (args.inputs or ROOT / "inputs")
     dest = ROOT / "dist"
     dest.mkdir(exist_ok=True)
     name = f"prefix-kv-{args.model}-{rev[:10]}"
     out = dest / (name + ".tar.gz")
-    if out.exists():
+    if previous and (dest / name).exists():
+        raise SystemExit(f"Use the existing directory: {dest / name}")
+    if not previous and out.exists():
         if sha256(out) != out.with_suffix(".gz.sha256").read_text().split()[0]:
             raise SystemExit("Bundle checksum mismatch. Preserve the file for inspection.")
         raise SystemExit(
@@ -85,6 +92,10 @@ def build(args):
         revisions = json.loads((folder / "revisions.json").read_text())
         for arm in ("main", "dev"):
             sha = revisions[arm]
+            if previous:
+                shutil.copyfile(previous / (arm + ".tar.gz"), folder / (arm + ".tar.gz"))
+                continue
+            source = args.sglang.resolve()
             if (
                 not re.fullmatch("[a-f0-9]{40}", sha)
                 or git(source, "rev-parse", "--verify", sha + "^{commit}") != sha
@@ -100,9 +111,15 @@ def build(args):
                 sha,
             )
         for model in ("glm53", "hy4") if args.model == "both" else (args.model,):
-            stage_inputs(folder, args.inputs, model)
+            stage_inputs(folder, inputs, model)
         files = sorted(p for p in folder.rglob("*") if p.is_file())
         sums = "".join(f"{sha256(p)}  {p.relative_to(folder)}\n" for p in files)
+        if previous:
+            for row in sums.splitlines():
+                path = row.split("  ", 1)[1]
+                if path.startswith("inputs/") or path in ("main.tar.gz", "dev.tar.gz"):
+                    if row not in checksums:
+                        raise SystemExit(f"Previous bundle checksum mismatch: {path}")
         (folder / "SHA256SUMS").write_text(sums)
         for task in ("verify", "selftest"):
             subprocess.run(
@@ -111,6 +128,10 @@ def build(args):
                 env={**os.environ, "PYTHON_BIN": sys.executable},
                 check=True,
             )
+        if previous:
+            folder.rename(dest / name)
+            print("Ready:", dest / name)
+            return
         archive = Path(tmp) / out.name
         with tarfile.open(archive, "w:gz", compresslevel=4) as tf:
             for path in [*files, folder / "SHA256SUMS"]:
@@ -128,16 +149,20 @@ def build(args):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    origin = parser.add_mutually_exclusive_group(required=True)
+    origin.add_argument(
         "--sglang",
         type=Path,
-        required=True,
         help="Checkout containing both commits in revisions.json",
+    )
+    origin.add_argument(
+        "--reuse-bundle",
+        type=Path,
+        help="Build a runnable directory with verified archives and inputs from an extracted bundle",
     )
     parser.add_argument(
         "--inputs",
         type=Path,
-        default=ROOT / "inputs",
         help="Local folder with glm53/ and optionally hy4/",
     )
     parser.add_argument("--model", choices=("glm53", "both"), default="glm53")

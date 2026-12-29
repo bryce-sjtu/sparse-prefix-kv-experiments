@@ -1,6 +1,42 @@
 # Ascend 950 本轮实验清单
 
-本轮先确认逐层 SDMA 的正确性和提交效率，再选择稀疏主 KV 分块大小。保留 page-first 布局、BF16 Indexer K 原有回载方式和 FP8 主 KV。先不重跑全量数据。
+**如果 HY4 卡在 `NPUW4A4MXFP4MoEMethod does not support swiglu_limit`，先执行下面的修复验证。** 已跑完的 GLM 和 KV 微基准不用重跑。两组保持 page-first 布局、BF16 Indexer K 原有回载方式和 FP8 主 KV。
+
+## HY4 修复验证
+
+在实验仓库的 `main` 分支操作。激活原有的 950 Python、CANN 和 ATB 环境。把 `OLD` 换成上次**已解压**的双模型目录，卡号换成已分配的空闲设备。
+
+```bash
+git pull --ff-only origin main
+export PYTHON_BIN="$(command -v python3)"
+OLD=/path/to/prefix-kv-both-7a01a9cbb5
+"$PYTHON_BIN" scripts/package.py --reuse-bundle "$OLD" --model both
+```
+
+等到自测通过且打印 `Ready` 后进入新目录。可复用 `7a01a9cbb5` 或 `c5e29dfc67` 的两份源码归档和输入。更新器检查校验和与提交号，只导出当前 Git 提交的脚本，不覆盖旧目录或复制旧结果。已生成过相同版本时直接进入该目录。
+
+```bash
+cd "dist/prefix-kv-both-$(git rev-parse HEAD | cut -c1-10)"
+export ASCEND_RT_VISIBLE_DEVICES=0
+bash run.sh hy4-moe --target 950
+```
+
+单卡测试依次检查 main 和 dev。它用两个合成的 MXFP4 专家执行真实的 W13 和 W2 分组矩阵乘。中间激活覆盖 gate 上界、up 正负边界。参考路径将同一 W13 输出传回 CPU 独立计算限幅激活，再交给同一 NPU W2 量化和投影。需要看到 `PASS main` 和 `PASS dev`。失败时保留 `results/950/hy4-moe/<分组-编号>/` 下的日志和 `compat.diff`。这一步不使用模型权重，也没有验证路由、权重加载或 attention。
+
+有八张卡时在**新目录**只重试 HY4 的 cd-311。不要从旧包运行 `run.sh`，它没有新的 MoE 适配。
+
+```bash
+export HY4_MODEL=/path/to/hy4
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+RUN="results/950/hy4-retry-$(date +%Y%m%d-%H%M%S)"
+bash run.sh smoke --target 950 --indexer bf16 --model hy4 --out "$RUN"
+cat "$RUN/hy4/summary.json"
+cat "$RUN/hy4/paired.csv"
+```
+
+核对 `complete=true`、`paired=1` 和 `first_token_agree=1`，并保留自动生成的 `$RUN-report.tar.gz`。如果权重加载、门控、sink 或 attention 后续报错，保留 `$RUN/hy4/jobs/*/engine.log`。
+
+## 本轮其他实验
 
 | 手头资源 | 先做什么 | 重点看什么 |
 |---|---|---|
@@ -69,7 +105,7 @@ bash run.sh quick950 "${SRC[@]}" --bench --repeats 5
 
 ## 3. 晚上跑 TP8
 
-进入上次的 `prefix-kv-both-7a01a9cbb5` 解压目录，或按 [打包说明](README.md#1-开发机上检查和打包) 生成带两组模型输入的新版离线包。主实验的源码版本没有变化。**不要用更早的 ACL 映射 Host 对照包**，这类包会覆盖外部后端设置。下面命令在**离线包根目录**执行，沿用已设置的 Python 和 CANN 环境。
+进入上方升级后的目录，或按 [打包说明](README.md#1-开发机上检查和打包) 生成带两组模型输入的新版离线包。**不要用更早的 ACL 映射 Host 对照包**，这类包会覆盖外部后端设置。下面命令在**新版离线包根目录**执行，沿用已设置的 Python 和 CANN 环境。已经完成的 smoke 可以跳过。
 
 ```bash
 export GLM53_MODEL=/path/to/glm53

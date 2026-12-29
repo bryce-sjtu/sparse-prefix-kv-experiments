@@ -1,6 +1,6 @@
 # SGLang 稀疏前缀 KV 回载实验
 
-**本轮从 [950 实验清单](EXPERIMENTS_950.md) 开始。** 在实验仓库直接运行 `bash run.sh quick950`，支持 1、2、4 张卡，无需权重。拿到 8 张卡后再用离线包跑 GLM-5.3 和 HY4。
+**本轮从 [950 实验清单](EXPERIMENTS_950.md) 开始。** 遇到 HY4 W4A4 的 `swiglu_limit` 报错，请先按 [HY4 修复验证](EXPERIMENTS_950.md#hy4-修复验证) 更新离线包，在一张 950 上跑合成专家，再用八卡跑 cd-311。KV 微基准仍可在实验仓库用 `bash run.sh quick950 --fetch-dev` 直接启动。
 
 只比较两个支持层间计算与传输重叠的方案，分别是 **main 逐层全量 SDMA** 和 **dev 按 Top-K 稀疏回载**。`smoke` 和 `full` 都只启动这两组，不运行旧的全层 H2D 基线。[revisions.json](revisions.json) 固定 [官方 SGLang](https://github.com/sgl-project/sglang) 的 main 和 [开发分支](https://github.com/bryce-sjtu/sglang/tree/dev) 的两个提交。每次运行在临时源码副本里应用兼容改动，并保存 `compat.diff`。
 
@@ -107,7 +107,9 @@ bash run.sh smoke --target 950 --indexer bf16
 cat results/950/smoke-bf16/glm53/summary.json
 ```
 
-仅 950 支持 `--indexer bf16`，主 KV 保持 FP8。HY4 需要带两份输入的包。两个导出树对称应用 ModelSlim 的 RMSNorm 关键字传参修正，包括可选的投影后归一化。导入预检不构造模型，HY4 的门控、sink 和量化 attention 接口仍需实卡验证。
+仅 950 支持 `--indexer bf16`，主 KV 保持 FP8。HY4 需要带两份输入的新版包。两组都应用 ModelSlim 的 RMSNorm 关键字传参修正和 HY4 的 MoE 适配。导入预检不构造模型，HY4 的门控、sink 和量化 attention 接口仍需实卡验证。
+
+对于带正数 `swiglu_limit=L` 的 HY4 W4A4 路由专家，保留非融合 W13，按 `SiLU(min(gate, L)) * clamp(up, -L, L)` 计算。中间计算使用 FP32，结果转回 W13 的输出类型，交给 W2 原生的 MXFP4 动态量化。保留模型配置中的 L，不改共享专家或 GLM。额外的激活计算和临时张量可能影响绝对耗时与峰值显存。两组使用同一实现。
 
 ```bash
 export HY4_MODEL=/path/to/hy4

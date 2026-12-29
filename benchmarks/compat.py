@@ -133,6 +133,49 @@ def adapt(source, model, indexer, chunk_size=16384):
         )
 
     if model == "hy4":
+        # Offline W4A4 already supports standalone GMMs. Return floating
+        # activations without scales so W2 performs its native MXFP4 quant.
+        edit(
+            "layers/moe/moe_runner/ascend.py",
+            (
+                "def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:",
+                """class _HY4ClippedSwiGLU(NPUSwigluWithLimit):
+    def _apply_activation(self, hidden_states):
+        gate, up = hidden_states.float().chunk(2, dim=-1)
+        gate = torch.nn.functional.silu(gate.clamp(max=self.limit))
+        out = gate * up.clamp(min=-self.limit, max=self.limit)
+        return out.to(hidden_states.dtype), None
+
+
+def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:""",
+            ),
+            (
+                """        if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
+            raise NotImplementedError(
+                "NPUW4A4MXFP4MoEMethod does not support swiglu_limit."
+            )
+        return False  # Keep main's separate MXFP8/W4A8 clamped activation.""",
+                """        if isinstance(kernel, NPUW4A4MXFP4MoEMethod) and not isinstance(
+            config.layer.w2_kernel,
+            (NPUW4A4MXFP4MoEMethod, NPUW4A8MXFP4MoEMethod, NPUMXFP8MoEMethod),
+        ):
+            raise NotImplementedError("Unsupported HY4 W4A4 down projection")
+        return False  # Preserve the clamp before W2 quantization.""",
+            ),
+            (
+                "        elif (\n            isinstance(kernel, (NPUW4A8MXFP4MoEMethod, NPUMXFP8MoEMethod))",
+                """        elif (
+            isinstance(kernel, NPUW4A4MXFP4MoEMethod)
+            and config.swiglu_limit is not None
+            and config.swiglu_limit > 0
+        ):
+            if config.activation != "silu" or not config.is_gated or config.use_tp_all_gather_activation:
+                raise NotImplementedError("Expected HY4 gated SiLU with local MXFP4 activation")
+            self.activation = _HY4ClippedSwiGLU(config.swiglu_limit)
+        elif (
+            isinstance(kernel, (NPUW4A8MXFP4MoEMethod, NPUMXFP8MoEMethod))""",
+            ),
+        )
         # ModelSlim's norm-bias wrapper accepts only hidden_size positionally.
         # Include the optional post-projection norm as well as the three fixed ones.
         edit(

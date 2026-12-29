@@ -305,35 +305,39 @@ def launch(folder, spec, arm):
         time.sleep(5)
 
 
-def run_bytes(args):
+def run_single_device(args, arm):
     os.umask(0o077)
-    out = (args.out or ROOT / "results" / args.target / "bytes").resolve()
-    job = out / ("dev-" + uuid.uuid4().hex[:10])
+    script = "hy4_moe.py" if args.mode == "hy4-moe" else "kv_bytes.py"
+    out = (args.out or ROOT / "results" / args.target / args.mode).resolve()
+    job = out / (arm + "-" + uuid.uuid4().hex[:10])
     job.mkdir(parents=True)
-    print("KV check:", job, flush=True)
+    print(args.mode, job, flush=True)
     write(
         job / "plan.json",
         dict(
             target=args.target,
-            revision=REVS["dev"],
+            revision=REVS[arm],
             harness=(ROOT / "harness-revision.txt").read_text().strip(),
             versions=versions(),
         ),
     )
     with tempfile.TemporaryDirectory(dir=job) as tmp:
-        subprocess.run(["tar", "-xzf", str(ROOT / "dev.tar.gz"), "-C", tmp], check=True)
+        subprocess.run(["tar", "-xzf", str(ROOT / f"{arm}.tar.gz"), "-C", tmp], check=True)
+        src = Path(tmp) / arm
+        if args.mode == "hy4-moe":
+            (job / "compat.diff").write_text(adapt(src, "hy4", "bf16"))
         idle(job, {**profile(args.target), "tp": 1})
-        src = Path(tmp) / "dev"
-        with (job / "bytes.log").open("w") as log:
+        log_path = job / f"{args.mode}.log"
+        with log_path.open("w") as log:
             run = subprocess.run(
-                [sys.executable, "-u", str(ROOT / "scripts/kv_bytes.py"), args.target],
+                [sys.executable, "-u", str(ROOT / "scripts" / script), args.target],
                 cwd=src,
-                env=environment("dev", src, job),
+                env=environment(arm, src, job),
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
         (job / "exit_code").write_text(str(run.returncode) + "\n")
-        subprocess.run(["tail", "-n", "30", str(job / "bytes.log")], check=False)
+        subprocess.run(["tail", "-n", "30", str(log_path)], check=False)
         run.check_returncode()
 
 
@@ -364,7 +368,7 @@ def report(folder):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "mode", choices=["verify", "plan", "bytes", "imports", "smoke", "full", "report"]
+        "mode", choices=["verify", "plan", "bytes", "hy4-moe", "imports", "smoke", "full", "report"]
     )
     p.add_argument("--target", choices=["910", "950"])
     p.add_argument("--model", choices=["glm53", "hy4", "both"], default="glm53")
@@ -402,10 +406,16 @@ def main():
     verify()
     if args.mode == "verify":
         return
+    if args.mode == "hy4-moe":
+        if args.target != "950" or args.cases or args.chunk_size or args.repeats:
+            p.error("Use hy4-moe --target 950 with optional --out")
+        for arm in REVS:
+            run_single_device(args, arm)
+        return
     if args.mode == "bytes":
         if args.model != "glm53" or args.indexer != "native" or args.cases or args.chunk_size:
             p.error("bytes runs synthetic KV tests. Pass only --target and optional --out")
-        run_bytes(args)
+        run_single_device(args, "dev")
         return
     if args.cases and args.mode not in ("plan", "full"):
         p.error("--cases is for plan/full")

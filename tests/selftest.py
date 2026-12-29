@@ -458,7 +458,9 @@ class HarnessTest(unittest.TestCase):
             "+                indexer_kv_dtype=torch.bfloat16," in diff, indexer == "bf16"
         )
         self.assertEqual("hy_gate" in diff, model == "hy4")
+        self.assertEqual("layers/moe/moe_runner/ascend.py" in diff, model == "hy4")
         if model == "hy4":
+            self.check_hy4_activation(root / "python/sglang/srt")
             model_path = root / "python/sglang/srt/models/hunyuan_v4.py"
             norms = [
                 node
@@ -492,6 +494,30 @@ class HarnessTest(unittest.TestCase):
             self.assertIn(
                 "transfer_pages(self, host_indices, device_indices, TransferDirection.D2H)", src
             )
+
+    def check_hy4_activation(self, root):
+        # Exercise the exported activation without importing the NPU-only stack.
+        try:
+            import torch
+        except ImportError:
+            return
+        activation = (root / "hardware_backend/npu/moe/activation.py").read_text()
+        runner = (root / "layers/moe/moe_runner/ascend.py").read_text()
+        self.assertNotIn("NPUW4A4MXFP4MoEMethod does not support swiglu_limit", runner)
+        self.assertIn("self.activation = _HY4ClippedSwiGLU(config.swiglu_limit)", runner)
+        scope = {"torch": torch, "BaseActivation": object}
+        for src, name in ((activation, "NPUSwigluWithLimit"), (runner, "_HY4ClippedSwiGLU")):
+            cls = next(
+                n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == name
+            )
+            exec(compile(ast.Module([cls], []), name, "exec"), scope)
+        for dtype in (torch.float32, torch.bfloat16):
+            x = torch.tensor([[20, -15, 2, 0, 12, 1, -15, 7]], dtype=dtype)
+            got, scale = scope["_HY4ClippedSwiGLU"](10.0)._apply_activation(x)
+            gate = torch.tensor([[10.0, -15.0, 2.0, 0.0]])
+            ref = gate * gate.sigmoid() * torch.tensor([[10.0, 1.0, -10.0, 7.0]])
+            self.assertIsNone(scale)
+            torch.testing.assert_close(got, ref.to(dtype), rtol=1e-6, atol=1e-10)
 
 
 if __name__ == "__main__":
