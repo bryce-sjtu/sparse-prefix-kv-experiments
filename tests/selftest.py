@@ -422,7 +422,9 @@ class HarnessTest(unittest.TestCase):
         root = Path(d) / arm
         chunk_size = 8192 if model == "hy4" else 16384
         diff = adapt(root, model, indexer, chunk_size)
-        self.assertEqual("bfloat16" in diff, indexer == "bf16")
+        self.assertEqual(
+            "+                indexer_kv_dtype=torch.bfloat16," in diff, indexer == "bf16"
+        )
         self.assertEqual("hy_gate" in diff, model == "hy4")
         if model == "hy4":
             model_path = root / "python/sglang/srt/models/hunyuan_v4.py"
