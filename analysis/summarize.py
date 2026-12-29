@@ -15,6 +15,14 @@ def percentile(xs, p):
     return xs[lo] + (at - lo) * (xs[min(lo + 1, len(xs) - 1)] - xs[lo])
 
 
+def slowest_submit_ms(repeats):
+    if not repeats[0]["ranks"][0].get("h2d_submit_us"):
+        return None
+    return st.median(
+        max(sum(rank["h2d_submit_us"]) for rank in rep["ranks"]) / 1000 for rep in repeats
+    )
+
+
 def summarize(folder):
     plan = json.loads((folder / "manifest.json").read_text())
     rows, missing = [], []
@@ -62,12 +70,8 @@ def summarize(folder):
         baseline = [r["ranks"] for r in pair[0]["repeats"]]
         sparse = [rank for r in pair[1]["repeats"] for rank in r["ranks"]]
         # Host submission latency, not device completion. Old reports lack timers.
-        submit_ms = None
-        if baseline[0][0].get("h2d_submit_us"):
-            submit_ms = st.median(
-                max(sum(rank["h2d_submit_us"]) for rank in ranks) / 1000 for ranks in baseline
-            )
         runs = [rank["page_runs"] for ranks in baseline for rank in ranks if rank.get("page_runs")]
+        index_runs = [r["page_runs"] for r in sparse if r.get("page_runs")]
         chunks = [
             sum(((n + cap - 1) // cap) * layers for cap, n, layers in rank["staging_groups"])
             for rank in sparse
@@ -91,7 +95,11 @@ def summarize(folder):
                 dev_tokens=str(tokens[1]),
                 active_rank_groups=len(chosen),
                 mean_rank_group_selected_fraction=st.mean(chosen),
-                main_submit_ms_slowest_rank=submit_ms,
+                main_submit_ms_slowest_rank=slowest_submit_ms(pair[0]["repeats"]),
+                dev_index_submit_ms_slowest_rank=slowest_submit_ms(pair[1]["repeats"]),
+                dev_index_mean_2d_calls=st.mean(r["calls"] for r in index_runs)
+                if index_runs
+                else None,
                 main_mean_segments=st.mean(r["segments"] for r in runs) if runs else None,
                 main_mean_2d_calls=st.mean(r["calls"] for r in runs) if runs else None,
                 dev_mean_main_chunks=st.mean(chunks) if chunks else None,
@@ -111,6 +119,7 @@ def summarize(folder):
         revisions=plan["revisions"],
         baseline=plan["baseline"],
         main_h2d=plan.get("main_h2d"),
+        index_h2d=plan.get("index_h2d"),
         chunk_size=plan.get("chunk_size"),
         planned=len(plan["cases"]),
         paired=len(rows),

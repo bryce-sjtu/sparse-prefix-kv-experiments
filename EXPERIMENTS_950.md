@@ -1,8 +1,8 @@
 # Ascend 950 本轮实验清单
 
-**如果 HY4 卡在 `NPUW4A4MXFP4MoEMethod does not support swiglu_limit`，先执行下面的修复验证。** 已跑完的 GLM 和 KV 微基准不用重跑。两组保持 page-first 布局、BF16 Indexer K 原有回载方式和 FP8 主 KV。
+**本轮只需先复测 GLM-5.3 三条请求。** main 和 dev 都用逐层二维 SDMA 回载 BF16 Indexer K，按层记录和等待事件。dev 的稀疏主 KV 使用独立传输流，避免首组排在最后一层 Indexer K 后面。保留 page-first、FP8 主 KV 和 16384 行分块。旧版 dev 的整批结果可做历史对照，请用新目录重跑两组。
 
-## HY4 修复验证
+## 更新与复测
 
 在实验仓库的 `main` 分支操作。激活原有的 950 Python、CANN 和 ATB 环境。把 `OLD` 换成上次**已解压**的双模型目录，卡号换成已分配的空闲设备。
 
@@ -13,10 +13,36 @@ OLD=/path/to/prefix-kv-both-7a01a9cbb5
 "$PYTHON_BIN" scripts/package.py --reuse-bundle "$OLD" --model both
 ```
 
-等到自测通过且打印 `Ready` 后进入新目录。可复用 `7a01a9cbb5` 或 `c5e29dfc67` 的两份源码归档和输入。更新器检查校验和与提交号，只导出当前 Git 提交的脚本，不覆盖旧目录或复制旧结果。已生成过相同版本时直接进入该目录。
+等到自测通过且打印 `Ready` 后进入新目录。可复用 `7a01a9cbb5`、`c5e29dfc67` 或 `3e0be669ec` 的归档和输入。更新器校验归档和提交号，只导出当前 Git 提交的脚本。已生成过相同版本时直接进入该目录。
 
 ```bash
 cd "dist/prefix-kv-both-$(git rev-parse HEAD | cut -c1-10)"
+export ASCEND_RT_VISIBLE_DEVICES=0
+bash run.sh plan --target 950 --indexer bf16 --cases cd-311 --repeats 1
+bash run.sh bytes --target 950 --indexer bf16
+```
+
+确认计划显示 `Indexer K H2D: per_layer_2d`。单卡检查使用合成页，先验证全量路径，再经 dev 的 L2 和逐层事件检查紧凑 Indexer K。看到 `PASS: BF16 per-layer Indexer K` 后，有八张卡时在同一目录运行以下命令。
+
+```bash
+export GLM53_MODEL=/path/to/glm53
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+OUT="results/950/glm-index-$(date +%Y%m%d-%H%M%S)"
+bash run.sh full --target 950 --model glm53 --indexer bf16 --chunk-size 16384 \
+  --cases cd-311,cd-85,lb-66ebd3ba5a08c7b9b35e0446 --repeats 5 --out "$OUT"
+cat "$OUT/glm53/summary.json"
+cat "$OUT/glm53/paired.csv"
+```
+
+保留自动生成的 `$OUT-report.tar.gz`。检查 `complete=true`、`paired=3`、每条 `first_token_agree=5`。单段、78 个物理 Indexer K 层时，`main_mean_2d_calls` 应为 156，`dev_index_mean_2d_calls` 应为 78。运行器也验证紧凑层映射、每层等待与稀疏主 KV 路径。复用 Top-K 不会跳过已分配的 Indexer K 副本。
+
+比较 `main_submit_ms_slowest_rank` 和 `dev_index_submit_ms_slowest_rank` 时，前者包含主 KV 与 Indexer K，后者只含 Indexer K。两者都统计 Host 提交函数耗时。CPU 仍需提交所有层才能启动当前 Forward，设备上的重叠时长需看时间线。
+
+## HY4 修复验证
+
+以下为可选的 HY4 检查。在上面的新版目录中执行。
+
+```bash
 export ASCEND_RT_VISIBLE_DEVICES=0
 bash run.sh hy4-moe --target 950
 ```
@@ -98,6 +124,7 @@ bash run.sh quick950 "${SRC[@]}" --bench --repeats 5
 | `summary.json` 中的 `median_slowest_ms` | 如何判断 |
 |---|---|
 | `full.legacy` 和 `full.paired_runs` | 同时搬主 KV 与 Indexer K。比较旧逐页提交和新连续页段二维 SDMA，越小越好 |
+| `index.paired_runs` | 只用逐层二维 SDMA 搬 Indexer K，检查主 KV 保持全零。计时包含设备同步 |
 | `sparse.rows6459.chunk*` | 中位选行量。比较 4096、8192、16384 三档 |
 | `sparse.rows13224.chunk*` | P95 选行量。检查分块收益是否稳定 |
 

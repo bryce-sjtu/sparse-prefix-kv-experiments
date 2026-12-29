@@ -24,22 +24,22 @@ def adapt(source, model, indexer, chunk_size=16384):
         )
         f.write_text(new)
 
-    # Share the writeback operator with dev. Only main needs the layer adapter.
+    def install(helper, code):
+        compile(code, helper, "exec")
+        with (root / helper).open("x") as f:
+            f.write(code)
+        changes.extend(difflib.unified_diff([], code.splitlines(True), "/dev/null", "b/" + helper))
+
+    if source.name == "main" or indexer == "bf16":
+        layer = Path(__file__).with_name("layer_sdma.py")
+        install("mem_cache/pool_host/layer_sdma.py", layer.read_text())
+
+    # Share the writeback operator with dev.
     if source.name == "main":
         common = "mem_cache/pool_host/mla_sdma.py"
         with tarfile.open(Path(__file__).resolve().parents[1] / "dev.tar.gz") as archive:
             shared = archive.extractfile("dev/python/sglang/srt/" + common).read().decode()
-        layer = Path(__file__).with_name("layer_sdma.py")
-        for helper, code in (
-            (common, shared),
-            ("mem_cache/pool_host/layer_sdma.py", layer.read_text()),
-        ):
-            compile(code, helper, "exec")
-            with (root / helper).open("x") as f:
-                f.write(code)
-            changes.extend(
-                difflib.unified_diff([], code.splitlines(True), "/dev/null", "b/" + helper)
-            )
+        install(common, shared)
         edit(
             "mem_cache/pool_host/mla.py",
             (
@@ -86,6 +86,8 @@ def adapt(source, model, indexer, chunk_size=16384):
             "mem_cache/selective_kv_staging.py",
             ("DEFAULT_CHUNK_SIZE = 16384", f"DEFAULT_CHUNK_SIZE = {chunk_size}"),
         )
+    if source.name == "dev" and indexer == "bf16":
+        adapt_selective_index(edit)
     if indexer == "bf16":
         # Archived 32-head software stack. Preserve the packed FP8 main.
         edit(
@@ -273,3 +275,71 @@ def prepare_dcp_extend_metadata_npu""",
             ),
         )
     return "".join(changes)
+
+
+def adapt_selective_index(edit):
+    """Give private restores the same SDMA loader and per-layer fences as main."""
+    edit(
+        "mem_cache/pool_host/mla.py",
+        (
+            "        return self.load_to_device_per_layer_physical",
+            """        if self.component == "index":
+            from sglang.srt.mem_cache.pool_host import mla_sdma
+            from sglang.srt.mem_cache.pool_host.layer_sdma import make_layer_loader
+
+            return make_layer_loader(self.pool, mla_sdma, index_only=True)
+        return self.load_to_device_per_layer_physical""",
+        ),
+        (
+            "        self._selective_staging = SelectiveKVStaging(",
+            """        # Do not queue the first sparse group behind the last Indexer K copy.
+        self.selective_main_stream = torch.get_device_module(native.k.device).Stream()
+        self._selective_staging = SelectiveKVStaging(""",
+        ),
+    )
+    edit(
+        "hardware_backend/npu/attention/selective_kv_restore.py",
+        (
+            """        completion = self.controller.l2_transfer_engine.submit_host_to_device(
+            [transfer], transfer_layer_id_max=1
+        )""",
+            """        count, on_layer_done = 1, None
+        if component == "index":
+            from sglang.srt.managers.cache_controller import LayerLoadingEvent
+
+            count = pool.layer_num
+            self._index_layers = LayerLoadingEvent(count)
+            on_layer_done = self._index_layers.complete
+        # Keep the transfer's tail event for release, fallback and materialization.
+        completion = self.controller.l2_transfer_engine.submit_host_to_device(
+            [transfer], transfer_layer_id_max=count, on_layer_done=on_layer_done
+        )""",
+        ),
+        (
+            """    def wait_for_index(self):
+        self._index_ready.wait()""",
+            """    def wait_for_index(self, layer_id):
+        self._index_layers.wait(layer_id)""",
+        ),
+        (
+            "        stream = first.controller.l2_transfer_engine.host_to_device_stream",
+            "        stream = pool.selective_main_stream",
+        ),
+    )
+    edit(
+        "hardware_backend/npu/modules/deepseek_v2_attention_mla_npu.py",
+        (
+            """    if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
+        # The first indexer is the first reader of restored index-K.
+        if restores is not None and m.layer_id == 0:
+            for state in restores:
+                if state is not None:
+                    state.wait_for_index()""",
+            """    # Match the baseline fence even on layers reusing an earlier top-k.
+    if restores is not None:
+        for state in restores:
+            if state is not None:
+                state.wait_for_index(m.layer_id)
+    if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):""",
+        ),
+    )

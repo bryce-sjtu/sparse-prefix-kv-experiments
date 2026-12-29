@@ -247,6 +247,7 @@ def manifest(model, args):
             else "full-page SDMA (per layer)"
         ),
         main_h2d="memcpy2d_async" if args.indexer == "bf16" else "legacy",
+        index_h2d="per_layer_2d" if args.indexer == "bf16" else "legacy",
         chunk_size=args.chunk_size or (16384 if args.target == "950" else 4096),
         indexer=args.indexer,
         hy4_adapter=model == "hy4",
@@ -316,6 +317,7 @@ def run_single_device(args, arm):
         job / "plan.json",
         dict(
             target=args.target,
+            indexer="bf16" if args.mode == "hy4-moe" else args.indexer,
             revision=REVS[arm],
             harness=(ROOT / "harness-revision.txt").read_text().strip(),
             versions=versions(),
@@ -324,13 +326,14 @@ def run_single_device(args, arm):
     with tempfile.TemporaryDirectory(dir=job) as tmp:
         subprocess.run(["tar", "-xzf", str(ROOT / f"{arm}.tar.gz"), "-C", tmp], check=True)
         src = Path(tmp) / arm
-        if args.mode == "hy4-moe":
-            (job / "compat.diff").write_text(adapt(src, "hy4", "bf16"))
+        if args.mode == "hy4-moe" or args.indexer == "bf16":
+            model = "hy4" if args.mode == "hy4-moe" else "glm53"
+            (job / "compat.diff").write_text(adapt(src, model, "bf16"))
         idle(job, {**profile(args.target), "tp": 1})
         log_path = job / f"{args.mode}.log"
         with log_path.open("w") as log:
             run = subprocess.run(
-                [sys.executable, "-u", str(ROOT / "scripts" / script), args.target],
+                [sys.executable, "-u", str(ROOT / "scripts" / script), args.target, args.indexer],
                 cwd=src,
                 env=environment(arm, src, job),
                 stdout=log,
@@ -413,8 +416,8 @@ def main():
             run_single_device(args, arm)
         return
     if args.mode == "bytes":
-        if args.model != "glm53" or args.indexer != "native" or args.cases or args.chunk_size:
-            p.error("bytes runs synthetic KV tests. Pass only --target and optional --out")
+        if args.model != "glm53" or args.cases or args.chunk_size:
+            p.error("bytes accepts --target and optional --indexer and --out")
         run_single_device(args, "dev")
         return
     if args.cases and args.mode not in ("plan", "full"):
@@ -443,6 +446,8 @@ def main():
                 spec["hy4_adapter"],
                 "main H2D:",
                 spec["main_h2d"],
+                "Indexer K H2D:",
+                spec["index_h2d"],
                 "dev chunk:",
                 spec["chunk_size"],
             )

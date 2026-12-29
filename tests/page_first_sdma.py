@@ -7,7 +7,7 @@ import torch
 from benchmarks.layer_sdma import make_layer_loader
 
 
-def check_layer_loader(device):
+def check_layer_loader(device, *, index_only=False, through_l2=False):
     on_npu = device == "npu"
     layers, pages, ps = 4, 6, 128
     src, dst = [1, 2, 4, 0], [3, 4, 1, 2]
@@ -31,6 +31,8 @@ def check_layer_loader(device):
     native = SimpleNamespace(k=d, v=torch.empty(0), index_k=di, index_scales=None)
     pool = SimpleNamespace(
         _native_buffers=native,
+        layer_num=layers,
+        prepare_transfer_indices=lambda host, device, backend: (host, device),
         pin_memory=True,
         page_size=ps,
         layout="page_first_kv_split",
@@ -45,8 +47,46 @@ def check_layer_loader(device):
             host_index_k=None if slot is None else hi[:, slot : slot + 1],
             device_index_k=None if slot is None else di[slot : slot + 1],
         )
-    load = make_layer_loader(pool, SimpleNamespace(host_memory_backend=lambda: "none"))
     hp, dp = tokens(src), tokens(dst)
+    if index_only:
+        expected.zero_()
+    if through_l2:
+        from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
+            SelectiveKVRestore,
+        )
+        from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
+
+        entry = SimpleNamespace(host_pool=pool, device_pool=None)
+        controller = SimpleNamespace(
+            mem_pool_host=SimpleNamespace(anchor_entry=entry),
+            l2_transfer_engine=L2TransferEngine("kernel_ascend"),
+        )
+        released = []
+        state = SelectiveKVRestore(
+            controller,
+            {0: range(2), 2: range(2, 4)},
+            0,
+            hp,
+            dp.to(device),
+            lambda: released.append(1),
+        )
+        try:
+            for layer in range(layers):
+                state.wait_for_index(layer)
+                if layer in (0, 2):
+                    slot = layer // 2
+                    if not torch.equal(di[slot].view(torch.uint8).cpu(), expected_i[slot]):
+                        raise AssertionError(f"Indexer K bytes differ at layer {layer}")
+            if torch.count_nonzero(d.view(torch.uint8).cpu()) or released:
+                raise AssertionError("Premature main copy or release")
+        finally:
+            state.release()
+        if released != [1]:
+            raise AssertionError("Expected a single host release")
+        return
+    load = make_layer_loader(
+        pool, SimpleNamespace(host_memory_backend=lambda: "none"), index_only=index_only
+    )
     if on_npu:
         compute, stream = torch.npu.current_stream(), torch.npu.Stream()
         stream.wait_stream(compute)

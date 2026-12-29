@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from analysis.summarize import summarize
+from analysis.summarize import slowest_submit_ms, summarize
 from benchmarks import ab, quick950, worker
 from benchmarks.compat import adapt
 from benchmarks.layer_sdma import layer_indices, page_runs, transfer_layer
@@ -116,6 +116,9 @@ class HarnessTest(unittest.TestCase):
         ):
             check_layer_loader("cpu")
             self.assertEqual(calls.call_count, 6)
+            calls.reset_mock()
+            check_layer_loader("cpu", index_only=True)
+            self.assertEqual(calls.call_count, 2)
 
     def test_physical_page_mapping(self):
         # Physical pages 2 and 0, logical layer 4 at compact index slot 1.
@@ -259,6 +262,7 @@ class HarnessTest(unittest.TestCase):
             profile=ab.profile("950"),
             indexer="bf16",
             main_h2d="memcpy2d_async",
+            index_h2d="per_layer_2d",
             chunk_size=8192,
         )
         for arm in ("main", "dev"):
@@ -266,15 +270,42 @@ class HarnessTest(unittest.TestCase):
             for rank in ranks:
                 rank.update(index_dtype="torch.bfloat16", index_scale_dtype=None)
                 rank["page_runs"] = dict(pages=8, segments=3, calls=240)
+                if arm == "dev":
+                    rank["page_runs"]["calls"] = 6
+                    rank["h2d"] = [[78, True, False]]
+                    rank["sdma"] = ["D2H", "H2D", "H2D"]
+                    rank["layer_copies"] = [[i, int(i in (0, 4))] for i in range(78)]
+                    rank["index_waits"] = list(range(78))
                 rank["staging_groups"] = [[8192, 12, 4], [8192, 9, 74]]
             cache = dict(host=h, device=0)
             worker.check_path(arm, case, cache, ranks, plan, h)
             if arm == "main":
                 ranks[0]["page_runs"]["calls"] -= 1
             else:
+                for field, wrong in (
+                    ("index_waits", [0]),
+                    ("h2d", [[1, False, False]]),
+                    ("layer_copies", [[0, 2]] + [[i, 0] for i in range(1, 78)]),
+                ):
+                    with self.subTest(field=field), self.assertRaises(RuntimeError):
+                        worker.check_path(
+                            arm,
+                            case,
+                            cache,
+                            [dict(ranks[0], **{field: wrong}), *ranks[1:]],
+                            plan,
+                            h,
+                        )
                 ranks[0]["staging_groups"][0][0] = 4096
             with self.assertRaises(RuntimeError):
                 worker.check_path(arm, case, cache, ranks, plan, h)
+
+    def test_submit_time_uses_slowest_rank_of_each_repeat(self):
+        runs = [
+            {"ranks": [{"h2d_submit_us": a}, {"h2d_submit_us": b}]}
+            for a, b in (([900, 600], [400]), ([600], [4000]), ([8000], [1200]))
+        ]
+        self.assertEqual(slowest_submit_ms(runs), 4.0)
 
     def test_invalid(self):
         h = 100000
@@ -472,7 +503,7 @@ class HarnessTest(unittest.TestCase):
                 self.assertEqual(len(call.args), 1)
                 self.assertEqual([k.arg for k in call.keywords], ["eps"])
                 self.assertEqual(ast.unparse(call.keywords[0].value), "config.rms_norm_eps")
-        self.assertEqual("mla_sdma.py" in diff, arm == "main")
+        self.assertEqual("pool_host/mla_sdma.py" in diff, arm == "main")
         src = (root / "python/sglang/srt/mem_cache/pool_host/mla.py").read_text()
         helper = (root / "python/sglang/srt/mem_cache/pool_host/mla_sdma.py").read_text()
         self.assertIn('impl="aclrt"', helper)
@@ -480,6 +511,18 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("TransferDirection.D2H", src)
         if arm == "dev":
             self.assertIn("def make_host_to_device_layer_loader", src)
+            self.assertEqual("index_only=True" in src, indexer == "bf16")
+            module = root / "python/sglang/srt/hardware_backend/npu"
+            attention = (module / "modules/deepseek_v2_attention_mla_npu.py").read_text()
+            if indexer == "bf16":
+                self.assertLess(
+                    attention.index("state.wait_for_index(m.layer_id)"),
+                    attention.index(
+                        "topk_indices = m.indexer(", attention.index("def forward_dsa_prepare_npu")
+                    ),
+                )
+            else:
+                self.assertIn("state.wait_for_index()", attention)
             staging = (root / "python/sglang/srt/mem_cache/selective_kv_staging.py").read_text()
             self.assertIn("def submit_group(", staging)
             self.assertIn("class GroupTransfer:", staging)

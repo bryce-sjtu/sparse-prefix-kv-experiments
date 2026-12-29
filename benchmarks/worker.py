@@ -30,10 +30,12 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
 
     job = Path(os.environ["AB_JOB"])
     arm = os.environ["AB_ARM"]
+    layered_index = json.loads((job / "plan.json").read_text()).get("index_h2d") == "per_layer_2d"
     pending = []
     calls = []
     group_spans = []
     layer_waits = []
+    index_waits = []
     queries = []
     submit = L2TransferEngine.submit_host_to_device
     flush = Scheduler.flush_cache
@@ -72,7 +74,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
 
     def observed(self, transfers, **kw):
         record = kw.get("on_layer_done")
-        if arm == "main" and record is not None:
+        if record is not None:
             start = len(sdma)
 
             def on_layer_done(layer):
@@ -96,7 +98,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         )
         return done
 
-    if arm == "main":
+    if arm == "main" or layered_index:
         from sglang.srt.managers.cache_controller import LayerLoadingEvent
         from sglang.srt.mem_cache.pool_host import layer_sdma
 
@@ -116,11 +118,12 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         def observed_layer_wait(self, layer_index):
             wait_layer(self, layer_index)
             # Indexer and attention can both wait on the same event.
-            if not layer_waits or layer_waits[-1] != layer_index:
-                layer_waits.append(layer_index)
+            waits = layer_waits if arm == "main" else index_waits
+            if not waits or waits[-1] != layer_index:
+                waits.append(layer_index)
 
         LayerLoadingEvent.wait = observed_layer_wait
-    else:
+    if arm == "dev":
         from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
             SelectiveKVRestore,
         )
@@ -197,6 +200,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             calls.clear()
             group_spans.clear()
             layer_waits.clear()
+            index_waits.clear()
             queries.clear()
             return flush(self, *a, **kw)
         # The deferred flush wrapper waits for is_fully_idle on all TP ranks.
@@ -236,6 +240,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
             layer_copies=layer_copies,
             group_spans=group_spans,
             layer_waits=layer_waits,
+            index_waits=index_waits,
             restores=[
                 dict(
                     history=h,
@@ -256,6 +261,7 @@ def scheduler_entry(server_args, port_args, gpu_id, tp_rank, *args, **kwargs):
         calls.clear()
         group_spans.clear()
         layer_waits.clear()
+        index_waits.clear()
         queries.clear()
         pending.clear()
         return True
@@ -328,34 +334,36 @@ def check_path(arm, case, cache, ranks, plan, total):
             or (target == "910" and r["index_scale_dtype"] != "torch.float16")
         ):
             raise RuntimeError(f"Unexpected pool configuration: {r}")
-        if arm == "main":
+        layered_index = plan.get("index_h2d") == "per_layer_2d"
+        if arm == "main" or layered_index:
             layers = list(range(r["layers"]))
             index_layers = set(r["index_layers"])
-            if plan.get("main_h2d") == "memcpy2d_async":
+            main_copy = int(arm == "main")
+            copies = main_copy * len(layers) + len(index_layers)
+            if layered_index or plan.get("main_h2d") == "memcpy2d_async":
                 runs = r["page_runs"]
                 if (
                     not runs
                     or runs["pages"] * r["main_shape"][2] != h
                     or not 1 <= runs["segments"] <= runs["pages"]
-                    or runs["calls"] != runs["segments"] * (len(layers) + len(index_layers))
+                    or runs["calls"] != runs["segments"] * copies
                 ):
                     raise RuntimeError(f"Incorrect per-layer 2D SDMA coverage: {runs}")
             if (
                 len(layers) <= 1
                 or r["h2d"] != [[len(layers), True, False]]
-                or r["restores"]
+                or (arm == "main" and r["restores"])
                 or not index_layers.issubset(layers)
                 or len(index_layers) != r["index_shape"][1]
-                or r["sdma"].count("H2D") != len(layers) + len(index_layers)
-                or r["layer_copies"] != [[i, 1 + int(i in index_layers)] for i in layers]
-                or r["layer_waits"] != layers
+                or r["sdma"].count("H2D") != copies
+                or r["layer_copies"] != [[i, main_copy + int(i in index_layers)] for i in layers]
+                or r["layer_waits" if arm == "main" else "index_waits"] != layers
             ):
                 raise RuntimeError(f"Missing per-layer SDMA copies, events or waits: {r}")
-        else:
-            if (
-                r["h2d"] != [[1, False, False]]
-                or r["sdma"].count("H2D") != 1
-                or len(r["restores"]) != 1
+        if arm == "dev":
+            if len(r["restores"]) != 1 or (
+                not layered_index
+                and (r["h2d"] != [[1, False, False]] or r["sdma"].count("H2D") != 1)
             ):
                 raise RuntimeError(f"Missing private restore or extra H2D: {r}")
             s = r["restores"][0]
@@ -487,7 +495,7 @@ def main():
             raise RuntimeError("Wrong SDMA adapter")
         if plan["arm"] == "main" and not callable(mla.transfer_layer):
             raise RuntimeError("Missing layer SDMA adapter")
-        if plan["arm"] == "main" and plan["main_h2d"] == "memcpy2d_async":
+        if plan.get("index_h2d") == "per_layer_2d":
             from sglang.srt.mem_cache.pool_host import layer_sdma
 
             layer_sdma.memcpy2d_async()

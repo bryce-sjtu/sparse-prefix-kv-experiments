@@ -1,22 +1,25 @@
 # SGLang 稀疏前缀 KV 回载实验
 
-**本轮从 [950 实验清单](EXPERIMENTS_950.md) 开始。** 遇到 HY4 W4A4 的 `swiglu_limit` 报错，请先按 [HY4 修复验证](EXPERIMENTS_950.md#hy4-修复验证) 更新离线包，在一张 950 上跑合成专家，再用八卡跑 cd-311。KV 微基准仍可在实验仓库用 `bash run.sh quick950 --fetch-dev` 直接启动。
+**本轮按 [950 实验清单](EXPERIMENTS_950.md) 更新旧包，先做单卡校验，再跑 GLM 三条请求。** 950 BF16 对照的两组现在都用逐层 SDMA 回载 Indexer K。HY4 的 [W4A4 专家检查](EXPERIMENTS_950.md#hy4-修复验证) 可单独运行。
 
 只比较两个支持层间计算与传输重叠的方案，分别是 **main 逐层全量 SDMA** 和 **dev 按 Top-K 稀疏回载**。`smoke` 和 `full` 都只启动这两组，不运行旧的全层 H2D 基线。[revisions.json](revisions.json) 固定 [官方 SGLang](https://github.com/sgl-project/sglang) 的 main 和 [开发分支](https://github.com/bryce-sjtu/sglang/tree/dev) 的两个提交。每次运行在临时源码副本里应用兼容改动，并保存 `compat.diff`。
 
 > **请重新打包，停用旧的 ACL 对照包。** 旧包会自行设置子进程的 Host 后端，仅在终端导出 `none` 无法修正旧包。曾出现整机失联的节点需由运维确认健康后再使用。切换传输路径尚未经过本版实卡验证，原故障的根因仍待确认。
 
-两个分组均使用 `kernel_ascend`、`page_first_kv_split` 和 `SGLANG_HICACHE_HOST_MEM_BACKEND=none`，Host 池使用普通锁页内存。两侧写回与 dev 的 Indexer K 整批回载沿用 `transfer_kv_dim_exchange(impl="aclrt")`。950 BF16 的 main 逐层回载使用 CANN Runtime 的 `aclrtMemcpy2dAsync`。这两种 SDMA 调用都不注册 AIV 可直接访问的 Host 映射。遇到接口不兼容时停止，不要切回 `acl`。
+两个分组均使用 `kernel_ascend`、`page_first_kv_split` 和 `SGLANG_HICACHE_HOST_MEM_BACKEND=none`，Host 池使用普通锁页内存。两侧写回沿用 `transfer_kv_dim_exchange(impl="aclrt")`。下表适用于 950 的 `--indexer bf16`。两侧的 Indexer K 均由 CANN Runtime 的 `aclrtMemcpy2dAsync` 搬运。
 
 | 路径 | main + SDMA 适配 | dev |
 |---|---|---|
 | 预热写回 D2H | 全层整页 SDMA | 同左 |
-| 历史前缀回载 H2D | 每层提交全部命中页的主 KV，有 Indexer K 的层再提交对应的 K 和可选 scale | 先用 SDMA 回载 Indexer K 和可选 scale，主 KV 按 Top-K 选行 |
-| 逐层就绪 | HiCache 在本层所有拷贝入队后记录事件，计算流等本层事件 | CPU gather、锁页缓冲区 H2D、NPU scatter，整组提交、逐层就绪 |
+| Indexer K | 每层主 KV 提交后复制该层的 Indexer K，再记录本层事件 | 同一套页段和层槽位映射，只复制该层的 Indexer K，再记录本层事件 |
+| 主 KV | 每层搬运全部命中页 | 按 Top-K 选行，独立流执行分组提交和逐层 scatter |
+| 计算流等待 | 本层的联合完成事件 | 本层 Indexer K 事件，随后在 attention 前等本层主 KV |
 
 [兼容脚本](benchmarks/compat.py) 保留固定 main 的调度、Host 布局、L2 传输流、逐层回调和等待逻辑，只在传输入口接入 [SDMA 适配器](benchmarks/layer_sdma.py)。950 使用 `--indexer bf16` 时，每次 L2 提交只计算一次物理页段。源、目标页号都连续递增才合并。每层复用上游的层视图，用 Host 实际页跨度作为源 pitch、单页有效字节数作为目标 pitch、段内页数作为 height，向当前 H2D 流异步提交。主 KV 和 Indexer K 使用各自的层槽号。单段、78 层且每层有 Indexer K 时共 156 次二维调用。碎片会增加调用数。910 与原生量化 Indexer 继续使用原有逐层适配。
 
-dev 保持 Indexer K 的存储、回载和首层等待不变。主 KV 的选行掩码在独立索引流异步回传到可复用的锁页缓冲，提交独立的 Q 投影后才等待掩码。每个 Top-K 组在同一流上复用一份设备暂存，CPU gather 通过平移源视图复用同组行索引。950 默认每块最多 16384 行，910 默认 4096 行。可用 `--chunk-size 4096`、`8192` 或 `16384` 对照；只影响 dev 主 KV。
+950 BF16 的 dev 在每个请求上保存逐层事件。复用 Top-K 的层也按层等待，紧凑存储下没有物理槽位的层不复制 Indexer K。全层尾事件用于释放 Host 页、异常回退和补齐。稀疏主 KV 使用独立的传输流，首组可以在后续层的 Indexer K 仍在传输时入队。CPU 仍要完成整个 L2 提交才能开始本次 Forward。910 和 950 原生量化 Indexer 的 dev 沿用整批回载。
+
+主 KV 的选行掩码在独立索引流回传到锁页缓冲，提交 Q 投影后才等待掩码。每个 Top-K 组复用一份设备暂存。950 默认每块最多 16384 行，910 默认 4096 行。可用 `--chunk-size 4096`、`8192` 或 `16384` 对照，只影响 dev 主 KV。
 
 报告中请标注 `main + per-layer SDMA` 与 `dev + selective restore`。逐层 SDMA 会增加主机提交次数。两组均允许计算和后续层搬运交叠，实际重叠时间需通过设备时间线确认，结果不能直接代表官方默认 AIV 路径。
 
@@ -95,6 +98,7 @@ bash run.sh plan --target 950 --indexer bf16 --cases cd-311 --repeats 1
 source configs/ascend_950/env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
 bash run.sh bytes --target 950
+bash run.sh bytes --target 950 --indexer bf16
 ```
 
 两项 dev 测试及 `PASS: page-first asynchronous 2D SDMA` 均通过且确认整机健康后，使用已分配的 8 个设备。先检查导入，再回放一个 GLM-5.3 请求。每个 rank 默认申请 16 GiB Host 池，另需为权重、通信和系统预留内存。
@@ -130,7 +134,8 @@ bash run.sh report --out results/950/glm53-3cases-16k
 - 核对 `manifest.json` 中的 `host_backends`、`main_h2d` 和 `chunk_size`。950 BF16 的 `summary.json` 应显示 `page-first per-layer SDMA (paired runs)`。每条记录的 `warmup_sdma_writes` 给出各 rank 预热时成功提交的 D2H 次数。
 - main 的 `layer_copies` 记录每层事件前提交的组件数。950 BF16 另记 `page_runs` 中的总页数、连续段数、二维 Runtime 调用数和首层提交耗时。`layer_waits` 应依序覆盖全部层。单次全层 H2D 或空回调会导致检查失败。
 - `paired.csv` 的 `main_submit_ms_slowest_rank` 是每轮最慢 rank 的 Host 提交耗时再取中位数，不包含显式设备同步。`dev_mean_main_chunks` 按实际组行数和块上限计算，`dev_main_fraction` 按组层数加权，仅计主 KV。
-- dev 的 `sdma` 中应有一次 Indexer K 的 H2D。额外检查按组搬运的层范围、逐层等待和全量回退。稀疏主 KV 的行拷贝通过 staging 完成，单独记录。
+- 950 BF16 需要 `index_h2d=per_layer_2d`。dev 的 `index_waits` 逐层记录 Indexer K 等待，`layer_waits` 记录主 KV 的等待。每个实际存在的 Indexer K 层对应一次组件提交。单段且有 78 个物理 Indexer K 层时，main 共 156 次二维调用，dev 的 Indexer K 共 78 次。原生量化对照仍检查一次整批提交。
+- `dev_index_submit_ms_slowest_rank` 只统计 dev 的 Indexer K 提交。main 的计时包含两个组件。二者都包含 L2 函数内的准备和可能的队列等待，不能相减得到主 KV 的设备耗时。
 - TP16 下 cd-311 最后一个 rank 可能只有填充行。程序核对每个锚点实际使用的 Top-K 范围与有效 Query 数，只允许确实没有本地 Query 的组跳过选行。平均选择比例只包含实际提交的 rank 和组。
 - 第一次回放不计时。全量默认每个分组实测 5 次，按 case 计算中位耗时比 main/dev。大于 1 表示 dev 更快。计时为离线 Engine 的单 token 请求耗时，无法单独证明设备上的计算和传输重叠时长。
 - 结果目录包含 `manifest.json`、`jobs/`、`records/`、`paired.csv` 和 `summary.json`。相同参数再次运行可跳过已完成的 case。支持 `--order dev,main`、`--out`、`--cases` 和 `--repeats`。更换配置请使用新目录。报告可能包含内网路径和日志，不要提交到 GitHub。

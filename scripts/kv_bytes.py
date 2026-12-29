@@ -23,6 +23,14 @@ if __name__ == "__main__":
     if not {"910": is_npu_arch22, "950": is_npu_arch35}[target]():
         raise SystemExit(f"Device architecture does not match {target}")
     print(torch.npu.get_device_name(), flush=True)
+    if target == "950" and sys.argv[2:] == ["bf16"]:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from tests.page_first_sdma import check_layer_loader
+
+        check_layer_loader("npu")
+        check_layer_loader("npu", index_only=True, through_l2=True)
+        print("PASS: BF16 per-layer Indexer K, main KV untouched, host released")
+        sys.exit(0)
     path = src / "test/registered/npu/basic_function/HiCache/test_npu_selective_kv_restore_data.py"
     case = runpy.run_path(str(path))["TestSelectiveKVDataNPU"]
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(case)
@@ -34,4 +42,5 @@ if __name__ == "__main__":
         from tests.page_first_sdma import check_layer_loader
 
         check_layer_loader("npu")
+        check_layer_loader("npu", index_only=True)
         print("PASS: page-first asynchronous 2D SDMA, layer events and untouched pages")

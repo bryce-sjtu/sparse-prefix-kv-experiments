@@ -75,8 +75,8 @@ def copy_runs(host, device, runs, stream):
             raise RuntimeError(f"aclrtMemcpy2dAsync failed ({status}), pages={count}")
 
 
-def make_layer_loader(pool, sdma):
-    """L2 creates a loader per transfer, after translating physical indices."""
+def make_layer_loader(pool, sdma, *, index_only=False):
+    """Use the same layer views and paired page runs for full and index-only L2."""
     import torch
 
     native = pool._native_buffers
@@ -111,7 +111,8 @@ def make_layer_loader(pool, sdma):
         stream = int(stream() if callable(stream) else stream)
         if not stream:
             raise RuntimeError("Missing HiCache H2D stream")
-        copy_runs(binding["host_k"], binding["device_k"], runs, stream)
+        if not index_only:
+            copy_runs(binding["host_k"], binding["device_k"], runs, stream)
         if binding["device_index_k"] is not None:
             copy_runs(binding["host_index_k"], binding["device_index_k"], runs, stream)
 

@@ -76,8 +76,8 @@ def measure(torch, rank, barrier, repeats):
         },
     )
 
-    def full(legacy):
-        load = None if legacy else make_layer_loader(pool, mla_sdma)
+    def full(legacy, index_only=False):
+        load = None if legacy else make_layer_loader(pool, mla_sdma, index_only=index_only)
         events = []
         with torch.npu.stream(stream):
             for layer in range(LAYERS):
@@ -100,12 +100,12 @@ def measure(torch, rank, barrier, repeats):
             if not torch.equal(actual, expected):
                 raise RuntimeError(f"Byte mismatch on worker {rank}, layer {layer}")
 
-    def sample(name, fn, rows=None):
+    def sample(name, fn, rows=None, *, index_only=False):
         d.view(torch.uint8).zero_()
         di.view(torch.uint8).zero_()
         torch.npu.synchronize()
         fn()
-        check(h, d, rows)
+        check(h, d, tokens[:0] if index_only else rows)
         if rows is None:
             check(hi, di, None)
         times = []
@@ -119,6 +119,7 @@ def measure(torch, rank, barrier, repeats):
 
     sample("full.legacy", lambda: full(True))
     sample("full.paired_runs", lambda: full(False))
+    sample("index.paired_runs", lambda: full(False, index_only=True), index_only=True)
     for count in ROWS:
         rows = selected[:count].sort().values
         for cap in CAPS:
