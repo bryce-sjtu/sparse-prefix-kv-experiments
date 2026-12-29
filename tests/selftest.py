@@ -1,6 +1,7 @@
 """Offline harness tests only. Does not exercise any NPU or model."""
 
 import argparse
+import ast
 import copy
 import hashlib
 import json
@@ -362,6 +363,17 @@ class HarnessTest(unittest.TestCase):
         diff = adapt(root, model, indexer)
         self.assertEqual("bfloat16" in diff, indexer == "bf16")
         self.assertEqual("hy_gate" in diff, model == "hy4")
+        if model == "hy4":
+            model_path = root / "python/sglang/srt/models/hunyuan_v4.py"
+            norms = [
+                node for node in ast.walk(ast.parse(model_path.read_text()))
+                if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "RMSNorm"
+            ]
+            self.assertEqual(len(norms), 4)
+            for call in norms:
+                self.assertEqual(len(call.args), 1)
+                self.assertEqual([k.arg for k in call.keywords], ["eps"])
+                self.assertEqual(ast.unparse(call.keywords[0].value), "config.rms_norm_eps")
         self.assertEqual("mla_sdma.py" in diff, arm == "main")
         src = (root / "python/sglang/srt/mem_cache/pool_host/mla.py").read_text()
         helper = (root / "python/sglang/srt/mem_cache/pool_host/mla_sdma.py").read_text()

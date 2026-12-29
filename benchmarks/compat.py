@@ -9,11 +9,11 @@ def adapt(source, model, indexer):
     root = source / "python/sglang/srt"
     changes = []
 
-    def edit(path, *pairs):
+    def edit(path, *pairs, expected=1):
         f = root / path
         old = new = f.read_text()
         for before, after in pairs:
-            if new.count(before) != 1:
+            if new.count(before) != expected:
                 raise RuntimeError(f"Unexpected source revision at {path}: {before[:70]}")
             new = new.replace(before, after)
         compile(new, str(f), "exec")
@@ -115,6 +115,16 @@ def adapt(source, model, indexer):
         )
 
     if model == "hy4":
+        # ModelSlim's norm-bias wrapper accepts only hidden_size positionally.
+        # Include the optional post-projection norm as well as the three fixed ones.
+        edit(
+            "models/hunyuan_v4.py",
+            (
+                "RMSNorm(config.hidden_size, config.rms_norm_eps)",
+                "RMSNorm(config.hidden_size, eps=config.rms_norm_eps)",
+            ),
+            expected=4,
+        )
         # The generic HY4 forward demands MLA. Ascend dispatches DSA_NPU.
         # Route the same sigmoid gate and per-head attention sink through that path.
         edit(
