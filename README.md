@@ -1,5 +1,7 @@
 # SGLang 稀疏前缀 KV 回载实验
 
+如果 HY4 在加载时出现 `gate_gate_up_proj.weight`，请使用新包[单独补跑 HY4](EXPERIMENTS_950.md#hy4-修复验证)。原有 GLM 队列可继续运行。
+
 **今晚在 950 上跑全量，按 [内网更新和夜间启动说明](EXPERIMENTS_950.md) 复用旧包。** 在新包内用 `bash run.sh overnight950` 串行运行 GLM-5.3 的 163 条和 HY4 的 183 条请求，每组每条计时 5 次。两组均由后台线程逐层提交 BF16 Indexer K，主 KV 保持 FP8。请用最新提交重新生成离线包。
 
 | 优先级 | 任务 | 输出 |

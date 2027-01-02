@@ -1,17 +1,17 @@
 # Ascend 950 全量对照和夜间运行手册
 
-**本轮启用后台逐层提交。** 即使已经生成过 `f6a3aa815f` 夜跑包，也要从最新提交重新生成目录。新旧结果分别保存。启动命令不变。
+**本轮修复 HY4 融合 MLP 权重加载。** 已在 `b3ff35f955` 包排队或运行的 GLM 任务可以继续。复用该包的源码归档和输入生成新目录，按 [HY4 修复验证](#hy4-修复验证) 单独运行 HY4。
 
 今晚优先拿到 GLM-5.3 和 HY4 的配对 TTFT。共 346 个模型请求，每条 main 和 dev 各测 5 次，**全量共 3460 次计时**。两组串行使用同一组 8 张卡。上次 GLM 单模型全量约用 5 小时 32 分。本轮增加了分批重启开销，HY4 耗时还未知，一晚可能跑不完。每批都保存累计对照结果。
 
 ## 内网更新
 
-在已克隆的 [实验仓库](https://github.com/bryce-sjtu/sparse-prefix-kv-experiments) 根目录执行。激活之前成功运行 GLM 的 Python、CANN 和 ATB 环境。把 `OLD` 改为上次**已解压**的双模型包目录，内含 `SHA256SUMS`、两份源码归档和 `inputs/`。可以复用 `f6a3aa815f`、`a01602c138`、`7a01a9cbb5`、`c5e29dfc67` 或 `3e0be669ec` 的归档与输入。
+在已克隆的 [实验仓库](https://github.com/bryce-sjtu/sparse-prefix-kv-experiments) 根目录执行。激活之前成功运行 GLM 的 Python、CANN 和 ATB 环境。把 `OLD` 改为上次**已解压**的双模型包目录，内含 `SHA256SUMS`、两份源码归档和 `inputs/`。可以复用 `b3ff35f955`、`f6a3aa815f`、`a01602c138`、`7a01a9cbb5`、`c5e29dfc67` 或 `3e0be669ec` 的归档与输入。
 
 ```bash
 git pull --ff-only origin main
 export PYTHON_BIN="$(command -v python3)"
-OLD=/path/to/prefix-kv-both-f6a3aa815f
+OLD=/path/to/prefix-kv-both-b3ff35f955
 "$PYTHON_BIN" scripts/package.py --reuse-bundle "$OLD" --model both
 ```
 
@@ -120,7 +120,18 @@ dev  主 KV 线程                                等掩码 → 选行 → L0 �
 
 ## HY4 修复验证
 
-夜跑已包含这项检查。单独排查时，在空闲的分配卡上执行。
+`hy4-preview-w4a4` 的 dense MLP 已保存为 `gate_up_proj.weight`。main 和 dev 在导出 HY4 时保留已注册的融合参数名，由原有加载器处理 TP 分片。分开存储的 `gate_proj` 和 `up_proj` 照常加载。单卡 MoE 检查只覆盖合成专家，验证加载仍需要真实权重。
+
+在新包中配置 `HY4_MODEL` 和分配的 8 张空闲卡。先预览计划，等同一组卡上的 GLM 作业结束后再启动。首批 3 条会计入 183 条全量；续跑请保持同一目录和参数。
+
+```bash
+bash run.sh overnight950 --model hy4 --full-only --out results/950/night-hy4 --plan
+bash run.sh overnight950 --model hy4 --full-only --out results/950/night-hy4
+```
+
+检查首批两组的 `compat.diff`、`engine.log` 和 `hy4-full/hy4/paired.csv`，确认两组均成功加载并生成首 token。若再次出现相同的权重名错误，保留日志并停止重试。
+
+夜跑已包含单卡 MoE 检查。单独排查时，在空闲的分配卡上执行。
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0

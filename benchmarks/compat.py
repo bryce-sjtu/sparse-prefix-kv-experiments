@@ -139,6 +139,19 @@ def adapt(source, model, indexer, chunk_size=16384):
         )
 
     if model == "hy4":
+        # ModelSlim may store gate and up as one tensor. Let the normal
+        # unsharded dispatch pass it to the parameter's own TP loader.
+        edit(
+            "models/deepseek_common/deepseek_weight_loader.py",
+            (
+                """                    name = name.replace(weight_name, param_name)
+                    # Skip loading extra bias for GPTQ models.""",
+                """                    if f".{param_name}." in name and name in params_dict:
+                        continue
+                    name = name.replace(weight_name, param_name)
+                    # Skip loading extra bias for GPTQ models.""",
+            ),
+        )
         # Offline W4A4 already supports standalone GMMs. Return floating
         # activations without scales so W2 performs its native MXFP4 quant.
         edit(
