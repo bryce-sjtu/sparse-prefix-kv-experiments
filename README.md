@@ -1,8 +1,11 @@
 # SGLang 稀疏前缀 KV 回载实验
 
-如果 HY4 在加载时出现 `gate_gate_up_proj.weight`，请使用新包[单独补跑 HY4](EXPERIMENTS_950.md#hy4-修复验证)。原有 GLM 队列可继续运行。
+**950 上先跑完已排队的 GLM-5.3，再用修复包单独跑 HY4。** 新包保留 HY4 已融合的 `gate_up_proj.weight` 参数名，避免重复改名。真实权重加载仍需在 950 上验证。两组均由后台线程逐层提交 BF16 Indexer K，主 KV 保持 FP8。
 
-**今晚在 950 上跑全量，按 [内网更新和夜间启动说明](EXPERIMENTS_950.md) 复用旧包。** 在新包内用 `bash run.sh overnight950` 串行运行 GLM-5.3 的 163 条和 HY4 的 183 条请求，每组每条计时 5 次。两组均由后台线程逐层提交 BF16 Indexer K，主 KV 保持 FP8。请用最新提交重新生成离线包。
+1. **GLM-5.3** 继续使用原包和 `results/950/night-glm53`，目标 163 条。保留首次双模型队列的 `results/950/night` 供排查，前三条结果单独保存。
+2. **HY4** 按[内网更新](EXPERIMENTS_950.md#内网更新)复用旧包生成新目录，再按[单独补跑 HY4](EXPERIMENTS_950.md#hy4-修复验证)运行。使用 `results/950/night-hy4`，首批 3 条计入 183 条全量。每条请求在 main 和 dev 各计时 5 次。
+
+从零开始跑两个模型时，可用[双模型完整队列](EXPERIMENTS_950.md#双模型完整队列)。默认顺序如下。
 
 | 优先级 | 任务 | 输出 |
 |---|---|---|
@@ -11,7 +14,7 @@
 | 3 | 两个模型的代表请求分别交换执行顺序、测试 8192 和 4096 行分块 | 各自独立的配对报告 |
 | 4 | 1、2、4、8 个进程的传输微基准 | Host 提交和含设备同步的耗时 |
 
-明早在同一离线包目录运行 `bash run.sh overnight950 --status`。默认目录是 `results/950/night`，使用相同环境和启动命令可续跑。旧版 GLM 全量曾用约 5 小时 32 分，两个模型合计可能超过一晚。可设置 `--hours`，脚本会在请求之间检查时限。下面的单项命令供单独排查使用。
+在对应离线包目录运行 `bash run.sh overnight950 --status --out results/950/night-hy4` 查看 HY4 进度，GLM 单模型队列用 `--out results/950/night-glm53`。双模型队列默认目录是 `results/950/night`。使用相同环境和启动命令可续跑。可设置 `--hours`，脚本会在请求之间检查时限。
 
 只比较两个支持层间计算与传输重叠的方案，分别是 **main 逐层全量 SDMA** 和 **dev 按 Top-K 稀疏回载**。`smoke` 和 `full` 都只启动这两组，不运行旧的全层 H2D 基线。[revisions.json](revisions.json) 固定 [官方 SGLang](https://github.com/sgl-project/sglang) 的 main 和 [开发分支](https://github.com/bryce-sjtu/sglang/tree/dev) 的两个提交。每次运行在临时源码副本里应用兼容改动，并保存 `compat.diff`。
 

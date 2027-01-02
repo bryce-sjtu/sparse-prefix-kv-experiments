@@ -2,7 +2,7 @@
 
 **本轮修复 HY4 融合 MLP 权重加载。** 已在 `b3ff35f955` 包排队或运行的 GLM 任务可以继续。复用该包的源码归档和输入生成新目录，按 [HY4 修复验证](#hy4-修复验证) 单独运行 HY4。
 
-今晚优先拿到 GLM-5.3 和 HY4 的配对 TTFT。共 346 个模型请求，每条 main 和 dev 各测 5 次，**全量共 3460 次计时**。两组串行使用同一组 8 张卡。上次 GLM 单模型全量约用 5 小时 32 分。本轮增加了分批重启开销，HY4 耗时还未知，一晚可能跑不完。每批都保存累计对照结果。
+在原包目录用 `bash run.sh overnight950 --status --out results/950/night-glm53` 查看 GLM 单模型进度。保留原双模型目录 `results/950/night` 供排查。各队列有独立的 `night.json`，切换模型或改参数时使用新目录。汇总时分别使用 GLM 的 163 条和 HY4 的 183 条配对结果，避免重复统计首次双模型队列的前三条。
 
 ## 内网更新
 
@@ -19,12 +19,14 @@ OLD=/path/to/prefix-kv-both-b3ff35f955
 
 ```bash
 cd "dist/prefix-kv-both-$(git rev-parse HEAD | cut -c1-10)"
-bash run.sh overnight950 --plan
+bash run.sh overnight950 --model hy4 --full-only --out results/950/night-hy4 --plan
 ```
 
-确认计划预览出现 `background L2 + sparse staging`。预览校验两个源码版本和 163 + 183 条输入，不访问设备。后续命令都在这个新版离线包根目录执行。只有这里的脚本包含本轮实验队列。
+确认预览中有 `background L2 + sparse staging` 和 `hy4-full 1-3/183`。预览校验两个源码版本和 163 + 183 条输入，不访问设备。**已有 GLM 队列时，直接转到 [HY4 修复验证](#hy4-修复验证)。**
 
-## 今晚启动
+## 双模型完整队列
+
+从零开始时使用。默认串行运行两个模型，346 条请求在 main 和 dev 各测 5 次，共 3460 次全量计时，随后运行补充实验。可先用 `bash run.sh overnight950 --plan` 预览完整队列。
 
 将两个权重目录换成内网实际路径，均应含有 `config.json`。卡号换成分配给自己的 8 个空闲逻辑 NPU。TP8 默认每个 rank 分配 16 GiB Host 池，合计 128 GiB，另需预留权重、通信和系统内存。沿用健康节点上的普通锁页内存和 SDMA，子进程固定 `SGLANG_HICACHE_HOST_MEM_BACKEND=none`。停用此前会映射 Host 的 ACL/AIV 包。
 
@@ -63,7 +65,7 @@ tail -f results/950/night.log
 
 全量和补充实验分别落盘。两组同为 TP8、FP8 主 KV、BF16 Indexer K、`page_first_kv_split`，每页 128 个 token。main 逐层用二维 SDMA 回载主 KV 和 Indexer K。dev 用同样的方式逐层回载 Indexer K，主 KV 在独立流上按 Top-K 选行、整组提交、逐层等待。16384 是 dev 每块最多搬的主 KV 行数，模型的 chunked prefill 仍为 2048。历史版本 dev 整批回载 Indexer K 的数据单独保留。
 
-## 明早看结果
+## 查看双模型结果
 
 重新登录后进入**同一新版包**，查看进度无需权重或空闲卡。
 
@@ -122,14 +124,25 @@ dev  主 KV 线程                                等掩码 → 选行 → L0 �
 
 `hy4-preview-w4a4` 的 dense MLP 已保存为 `gate_up_proj.weight`。main 和 dev 在导出 HY4 时保留已注册的融合参数名，由原有加载器处理 TP 分片。分开存储的 `gate_proj` 和 `up_proj` 照常加载。单卡 MoE 检查只覆盖合成专家，验证加载仍需要真实权重。
 
-在新包中配置 `HY4_MODEL` 和分配的 8 张空闲卡。先预览计划，等同一组卡上的 GLM 作业结束后再启动。首批 3 条会计入 183 条全量；续跑请保持同一目录和参数。
+在[内网更新](#内网更新)生成的新包中，等同一组卡上的 GLM 作业结束、分配的 8 张卡空闲后再启动。请替换权重路径和设备号。单卡字节检查、两组 MoE 检查后，脚本先跑 3 条再自动跑 4 批，每批 45 条。合计 183 条，跳过反序、分块和微基准。续跑请保持同一目录和参数。
 
 ```bash
-bash run.sh overnight950 --model hy4 --full-only --out results/950/night-hy4 --plan
-bash run.sh overnight950 --model hy4 --full-only --out results/950/night-hy4
+export HY4_MODEL=/path/to/hy4-preview-w4a4
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+umask 077
+mkdir -p results/950
+nohup bash run.sh overnight950 --model hy4 --full-only --out results/950/night-hy4 \
+  >>results/950/night-hy4.log 2>&1 </dev/null &
 ```
 
-检查首批两组的 `compat.diff`、`engine.log` 和 `hy4-full/hy4/paired.csv`，确认两组均成功加载并生成首 token。若再次出现相同的权重名错误，保留日志并停止重试。
+在新包目录查看进度。首批结束后检查两组的 `compat.diff`、`engine.log` 和 `hy4-full/hy4/paired.csv`，确认两组均成功加载并生成首 token。若再次出现相同的权重名错误，保留日志并停止重试。
+
+```bash
+bash run.sh overnight950 --status --out results/950/night-hy4
+tail -n 40 results/950/night-hy4.log
+```
+
+全量完成时，`results/950/night-hy4/hy4-full/hy4/summary.json` 应有 `complete=true` 且 `paired=183`。保留新包的 `results/950/night-hy4/hy4-full-report.tar.gz` 和原包的 `results/950/night-glm53/glm53-full-report.tar.gz`，分别核对首 token 一致率和配对 TTFT。
 
 夜跑已包含单卡 MoE 检查。单独排查时，在空闲的分配卡上执行。
 
